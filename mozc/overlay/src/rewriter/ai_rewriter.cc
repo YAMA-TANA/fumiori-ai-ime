@@ -991,7 +991,7 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
     }
     if (!reused_cached_result) {
       ai_ranker::Client client(pipe_name_);
-      if (!client.RankRealtimeBatch(live_batch, 15, &live_results)) {
+      if (!client.RankRealtimeBatch(live_batch, 50, &live_results)) {
         return user_dict_applied;
       }
       // Cache only settled/confident results (confidence >= 0.55) or when all

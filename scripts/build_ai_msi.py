@@ -223,9 +223,6 @@ def build_msi() -> Path:
     installer_text = (MOZC / "win32" / "installer" / "installer_oss_64bit.wxs").read_text(
         encoding="utf-8"
     )
-    installer_text = installer_text.replace(
-        'CompressionLevel="high"', f'CompressionLevel="{wix_compression}"'
-    )
     installer_wxs.write_text(installer_text, encoding="utf-8")
 
     wix_command = shutil.which("wix") or shutil.which("wix.exe")
@@ -252,6 +249,7 @@ def build_msi() -> Path:
         "QtDir": str(support),
         "QtVer": "6",
         "PrivacyRtf": str(privacy_rtf),
+        "WixCompression": wix_compression,
     }
     command = [
         str(wix_exe), "build", "-nologo", "-arch", "x64",

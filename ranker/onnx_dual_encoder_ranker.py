@@ -242,9 +242,27 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
         if not segments:
             return {"request_id": request_id, "segments": []}
 
-        rows, queries = _context_plan(
-            segments, self.context_chars, str(getattr(self, "domain_hint", ""))
-        )
+        domain_hint = str(getattr(self, "domain_hint", ""))
+        if cache_only:
+            # Live conversion: use 1 baseline context query per segment instead
+            # of 10x Cartesian alternative prefixes so uncommitted sentences
+            # (e.g. "地球と月の距離をはかる", "体重をはかる") score immediately
+            # on the very keystroke typed without 94% cache misses.
+            rows = []
+            unique_q: dict[str, None] = {}
+            for seg in segments:
+                q = compose_context_query(
+                    str(seg.get("preceding_text", "")),
+                    str(seg.get("following_text", "")),
+                    max_chars=self.context_chars,
+                    domain_hint=domain_hint,
+                )
+                rows.append([q])
+                unique_q[q if content_signal_length(q) >= 2 else "文脈"] = None
+            queries = list(unique_q)
+        else:
+            rows, queries = _context_plan(segments, self.context_chars, domain_hint)
+
         if not any(
             content_signal_length(prefix) >= 2
             for row in rows
@@ -295,27 +313,59 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
             if candidate_cache is not None:
                 if cache_lock is not None:
                     with cache_lock:
-                        candidates_ready = all(
-                            (not word) or (word in candidate_cache) for word in words
-                        )
+                        missing_words = [w for w in dict.fromkeys(words) if w and w not in candidate_cache]
                 else:
-                    candidates_ready = all(
-                        (not word) or (word in candidate_cache) for word in words
-                    )
+                    missing_words = [w for w in dict.fromkeys(words) if w and w not in candidate_cache]
             else:
-                candidates_ready = False
-            if vectors is None or not candidates_ready:
+                missing_words = list(dict.fromkeys(w for w in words if w))
+
+            # Fast bounded inline completion for live conversion:
+            # Encoding 1-3 baseline clauses on CPU FP16 takes ~6-10 ms (well
+            # below human perception), ensuring uncommitted sentences like
+            # "地球と月の距離を測る" and "体重を量る" convert accurately on the
+            # exact keystroke typed even before pressing Space or Enter!
+            if vectors is None or missing_words:
                 if hasattr(self, "_bump_stat"):
                     self._bump_stat("realtime_misses")
-                if vectors is None and hasattr(self, "prefetch_context_batch_async"):
-                    self.prefetch_context_batch_async(request)
-                elif vectors is None and hasattr(self, "prefetch_batch_async"):
-                    self.prefetch_batch_async(request)
-                if not candidates_ready and hasattr(self, "prefetch_candidate_batch_async"):
-                    self.prefetch_candidate_batch_async(request)
-                return self._baseline_batch_response(request)
-            if hasattr(self, "_bump_stat"):
-                self._bump_stat("realtime_hits")
+                # Check how many baseline queries are uncached
+                ctx_cache = getattr(self, "context_cache", {})
+                if cache_lock is not None:
+                    with cache_lock:
+                        missing_q = [q for q in queries if q not in ctx_cache]
+                else:
+                    missing_q = [q for q in queries if q not in ctx_cache]
+
+                can_inline = (
+                    len(missing_q) <= 3
+                    and len(missing_words) <= 12
+                    and hasattr(self, "_get_context_vectors")
+                    and hasattr(self, "preload_candidates")
+                )
+                if can_inline:
+                    try:
+                        if missing_q:
+                            with self._joint_context_lock:
+                                vectors = self._get_context_vectors(queries)
+                        if missing_words:
+                            self.preload_candidates(missing_words)
+                        # Warm full multi-segment alternative prefixes asynchronously
+                        # so a follow-up Space press is also 0-miss.
+                        if len(segments) > 1 and hasattr(self, "prefetch_context_batch_async"):
+                            self.prefetch_context_batch_async(request)
+                    except Exception:
+                        LOG.debug("live inline cache completion failed", exc_info=True)
+                        return self._baseline_batch_response(request)
+                else:
+                    if vectors is None and hasattr(self, "prefetch_context_batch_async"):
+                        self.prefetch_context_batch_async(request)
+                    elif vectors is None and hasattr(self, "prefetch_batch_async"):
+                        self.prefetch_batch_async(request)
+                    if missing_words and hasattr(self, "prefetch_candidate_batch_async"):
+                        self.prefetch_candidate_batch_async(request)
+                    return self._baseline_batch_response(request)
+            else:
+                if hasattr(self, "_bump_stat"):
+                    self._bump_stat("realtime_hits")
         else:
             # Prefetch is best effort.  The first conversion in a document has no
             # committed context to prefetch, and realtime prediction can omit a

@@ -661,11 +661,12 @@ def _windows_pipe_server(pipe_name: str, ranker: Any, show_ui: bool = True,
         LOG.error("--pipe is available only on Windows")
         return 2
     pipe_name = normalize_windows_pipe_name(pipe_name)
-    k32 = ctypes.windll.kernel32
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     PIPE_ACCESS_DUPLEX = 0x00000003
     PIPE_TYPE_BYTE = 0x00000000
     PIPE_READMODE_BYTE = 0x00000000
     PIPE_WAIT = 0x00000000
+    PIPE_UNLIMITED_INSTANCES = 255
     # Do not expose the local ranker to remote SMB clients.  The IME and
     # ranker are expected to be on the same Windows host.
     PIPE_REJECT_REMOTE_CLIENTS = 0x00000008
@@ -694,7 +695,7 @@ def _windows_pipe_server(pipe_name: str, ranker: Any, show_ui: bool = True,
     indicator = LoadingIndicator(text="AI変換中…", enabled=show_ui)
     indicator.start()
 
-    LOG.info("listening on %s (loading_ui=%s, keep_alive=True, max_instances=8)", pipe_name, show_ui)
+    LOG.info("listening on %s (loading_ui=%s, keep_alive=True, max_instances=unlimited)", pipe_name, show_ui)
     if runtime_status is not None:
         runtime_status.write(force=True, state="on", pipe=pipe_name, ready_at=time.time())
 
@@ -841,10 +842,12 @@ def _windows_pipe_server(pipe_name: str, ranker: Any, show_ui: bool = True,
             handle = k32.CreateNamedPipeW(
                 pipe_name, PIPE_ACCESS_DUPLEX,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                8, 65536, 65536, 0, ctypes.byref(pipe_security))
+                PIPE_UNLIMITED_INSTANCES, 65536, 65536, 0, ctypes.byref(pipe_security))
             if not handle or handle == INVALID_HANDLE_VALUE:
-                LOG.error("CreateNamedPipeW failed: %s", ctypes.get_last_error())
-                return 2
+                err = ctypes.get_last_error()
+                LOG.warning("CreateNamedPipeW transient error=%s; retrying", err)
+                time.sleep(0.05)
+                continue
             connected = k32.ConnectNamedPipe(handle, None)
             if not connected and ctypes.get_last_error() != 535:  # ERROR_PIPE_CONNECTED
                 LOG.warning("ConnectNamedPipe failed: %s", ctypes.get_last_error())
