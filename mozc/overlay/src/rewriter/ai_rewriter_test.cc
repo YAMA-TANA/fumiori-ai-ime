@@ -60,11 +60,12 @@ class FakeRankerServer {
  public:
   FakeRankerServer(std::wstring pipe_name, std::string winner,
                    std::string required_fragment = std::string(),
-                   size_t expected_requests = 1)
+                   size_t expected_requests = 1, bool reverse_alternatives = false)
       : pipe_name_(std::move(pipe_name)),
         winner_(std::move(winner)),
         required_fragment_(std::move(required_fragment)),
-        expected_requests_(expected_requests) {
+        expected_requests_(expected_requests),
+        reverse_alternatives_(reverse_alternatives) {
     pipe_ = CreateNamedPipeW(pipe_name_.c_str(), PIPE_ACCESS_DUPLEX,
                              PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                              1, 65536, 65536, 0, nullptr);
@@ -210,8 +211,17 @@ class FakeRankerServer {
         response << "{\"id\":\"" << segment_ids[i]
                  << "\",\"winner_id\":\"" << winner
                  << "\",\"confidence\":"
-                 << (winner == winner_ && winner_enabled ? 0.95 : 0.60)
-                 << '}';
+                 << (winner == winner_ && winner_enabled ? 0.95 : 0.60);
+        if (reverse_alternatives_) {
+          response << ",\"candidate_order\":[";
+          const auto& ids = segment_candidate_ids[i];
+          for (auto it = ids.rbegin(); it != ids.rend(); ++it) {
+            if (it != ids.rbegin()) response << ',';
+            response << '"' << *it << '"';
+          }
+          response << ']';
+        }
+        response << '}';
       }
       response << "]}\n";
       const std::string payload = response.str();
@@ -274,6 +284,7 @@ class FakeRankerServer {
   std::string winner_;
   std::string required_fragment_;
   size_t expected_requests_;
+  bool reverse_alternatives_;
   mutable std::mutex readings_mutex_;
   std::vector<std::string> readings_;
   std::vector<std::string> requests_;
@@ -720,6 +731,53 @@ TEST(AiRewriterTest, SendsAtMostTenDistinctSurfacesToRanker) {
   const std::vector<size_t> counts = server.candidate_counts();
   ASSERT_EQ(counts.size(), 1);
   EXPECT_EQ(counts[0], 10);
+}
+
+TEST(AiRewriterTest, RanksAlternativesWithoutPromotingARejectedWinner) {
+  FakeRankerServer server(L"\\\\.\\pipe\\fumiori_correction_alternatives",
+                          "c0", "", 1, true);
+  ASSERT_TRUE(server.valid());
+  Segments segments;
+  auto* segment = segments.add_segment();
+  segment->set_key("こうせい");
+  segment->add_candidate()->value = "構成";
+  segment->add_candidate()->value = "公正";
+  segment->add_candidate()->value = "校正";
+  commands::Context context;
+  context.set_preceding_text("原稿の");
+  const auto request = ConversionRequestBuilder().SetContext(context).Build();
+  AiRewriter rewriter(L"\\\\.\\pipe\\fumiori_correction_alternatives");
+  ASSERT_TRUE(rewriter.Rewrite(request, &segments));
+  EXPECT_EQ(segment->candidate(0).value, "構成");
+  EXPECT_EQ(segment->candidate(1).value, "校正");
+  EXPECT_EQ(segment->candidate(2).value, "公正");
+}
+
+TEST(AiRewriterTest, RanksOnlyTheResizedSegmentsAlternatives) {
+  const std::wstring pipe = L"\\\\.\\pipe\\fumiori_resize_alternatives";
+  FakeRankerServer server(pipe, "c2", "", 1, true);
+  ASSERT_TRUE(server.valid());
+  Segments segments;
+  segments.set_resized(true);
+  auto* fixed = segments.add_segment();
+  fixed->set_segment_type(Segment::FIXED_BOUNDARY);
+  fixed->set_key("こうせい");
+  fixed->add_candidate()->value = "構成";
+  fixed->add_candidate()->value = "公正";
+  fixed->add_candidate()->value = "校正";
+  auto* next = segments.add_segment();
+  next->set_key("する");
+  next->add_candidate()->value = "する";
+  next->add_candidate()->value = "スル";
+  ConversionRequest::Options options;
+  options.fumiori_correction_segment = 0;
+  const auto request = ConversionRequestBuilder().SetOptions(options).Build();
+  AiRewriter rewriter(pipe);
+  ASSERT_TRUE(rewriter.Rewrite(request, &segments));
+  EXPECT_EQ(fixed->segment_type(), Segment::FIXED_BOUNDARY);
+  EXPECT_EQ(fixed->candidate(0).value, "構成");
+  EXPECT_EQ(fixed->candidate(1).value, "校正");
+  EXPECT_EQ(next->candidate(0).value, "する");
 }
 
 TEST(AiRewriterTest, DuplicateSurfacesAreNotSentAsSeparateChoices) {

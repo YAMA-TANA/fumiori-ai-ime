@@ -102,6 +102,14 @@ def test_multislot_export_runs_one_context_pass_with_cached_candidates(tmp_path)
         assert len(counts) == 1 and len(counts[0]) == 4
         assert ranker.rank_batch(request) == response
         assert len(counts) == 1
+        request["request_id"] = "focus-multislot-order"
+        extended = ranker.rank_batch(request)
+        ordered = [item for item in extended["segments"] if "candidate_order" in item]
+        assert ordered
+        for item in ordered:
+            source = next(segment for segment in request["segments"] if segment["id"] == item["id"])
+            assert set(item["candidate_order"]) == {candidate["id"] for candidate in source["candidates"]}
+        assert len(counts) == 1
     finally:
         ranker.candidate_store.close()
 

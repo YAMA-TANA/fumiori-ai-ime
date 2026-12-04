@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Sequence
 
 from ranker.typo_corrector import permits_typo_promotion
+from ranker.protocol import BATCH_SCORE_GAP_REQUEST_PREFIX
 
 from ranker.onnx_dual_encoder_base import (
     OnnxDualEncoderIMEReranker as _BaseRanker,
@@ -334,6 +335,7 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
 
     def _decode_multislot(self, request, *, realtime):
         result = self._baseline_batch_response(request)
+        include_gap = result["request_id"].startswith(BATCH_SCORE_GAP_REQUEST_PREFIX)
         segments = request.get("segments", [])
         if not segments:
             return result
@@ -387,6 +389,11 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
             order = sorted(range(len(scores)), key=scores.__getitem__, reverse=True)
             winner, runner = order[:2]
             margin = scores[winner] - scores[runner]
+            if include_gap:
+                result["segments"][index].update(
+                    score_gap=round(margin * 10_000),
+                    candidate_order=[str(candidates[j]["id"]) for j in order],
+                )
             required_margin = self.multislot_realtime_margin if realtime else self.multislot_explicit_margin
             if winner == 0 or margin < required_margin:
                 continue
@@ -812,6 +819,12 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
                 "winner_id": str(candidates[winner]["id"]),
                 "confidence": round(confidence, 4),
             })
+            if len(local) > 1 and request_id.startswith(BATCH_SCORE_GAP_REQUEST_PREFIX):
+                order = sorted(range(len(local)), key=local.__getitem__, reverse=True)
+                output[-1].update(
+                    score_gap=round((local[order[0]] - local[order[1]]) * 10_000),
+                    candidate_order=[str(candidates[j]["id"]) for j in order],
+                )
         return {"request_id": request_id, "segments": output}
 
     def prefetch_context_batch(self, request: Dict[str, Any]) -> Dict[str, Any]:

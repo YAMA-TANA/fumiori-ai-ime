@@ -134,5 +134,37 @@ TEST(InputStripWindowTest, UsesCompositionTargetWhenNoCaretIsAvailable) {
   EXPECT_FALSE(IsWindowVisible(handle));
 }
 
+TEST(InputStripWindowTest, WaitsForAnAnchorIndependentlyOfCandidateLayout) {
+  WindowManager manager;
+  manager.Initialize();
+  ASSERT_TRUE(manager.IsAvailable());
+
+  commands::RendererCommand command;
+  command.set_type(commands::RendererCommand::UPDATE);
+  command.set_visible(true);
+  auto* application = command.mutable_application_info();
+  application->set_show_input_strip(true);
+  application->set_keep_candidate_layout(true);
+  auto* output = command.mutable_output();
+  output->mutable_preedit()->mutable_input_strip()->set_reading("にほんご");
+  manager.UpdateLayout(command);
+  EXPECT_EQ(nullptr, FindWindowW(L"FumioriInputStrip", nullptr));
+  EXPECT_TRUE(output->preedit().has_input_strip());
+
+  auto* anchor = application->mutable_input_strip_caret();
+  anchor->set_left(120);
+  anchor->set_right(120);
+  anchor->set_top(100);
+  anchor->set_bottom(123);
+  manager.UpdateLayout(command);
+  const HWND handle = FindWindowW(L"FumioriInputStrip", nullptr);
+  ASSERT_NE(nullptr, handle);
+  EXPECT_TRUE(IsWindowVisible(handle));
+
+  application->set_show_input_strip(false);
+  manager.UpdateLayout(command);
+  EXPECT_FALSE(IsWindowVisible(handle));
+}
+
 }  // namespace
 }  // namespace mozc::renderer::win32

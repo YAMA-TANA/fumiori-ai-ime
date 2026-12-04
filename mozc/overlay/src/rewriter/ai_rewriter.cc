@@ -896,26 +896,54 @@ bool ApplySelectedPermutation(
   return true;
 }
 
-bool ApplyWinner(converter::Segment* segment,
-                 const ai_ranker::BatchSegmentResult& result,
-                 double minimum_confidence) {
+std::optional<size_t> EligibleWinner(
+    const converter::Segment* segment,
+    const ai_ranker::BatchSegmentResult& result, double minimum_confidence) {
   if (segment == nullptr || result.confidence < minimum_confidence) {
-    return false;
+    return std::nullopt;
   }
   size_t winner_index = 0;
   if (!ParseCandidateId(result.winner_id, segment->candidates_size(),
                         &winner_index) || winner_index == 0) {
-    return false;
+    return std::nullopt;
   }
   if ((segment->candidate(winner_index).attributes &
        converter::Attribute::TYPING_CORRECTION) &&
       (!fumiori::GetInputSettings().typo_auto_commit_live ||
        result.confidence < 0.9)) {
-    return false;
+    return std::nullopt;
   }
-  segment->move_candidate(static_cast<int>(winner_index), 0);
+  return winner_index;
+}
+
+bool ApplyWinner(converter::Segment* segment,
+                 const ai_ranker::BatchSegmentResult& result,
+                 double minimum_confidence) {
+  const auto winner = EligibleWinner(segment, result, minimum_confidence);
+  if (!winner) return false;
+  segment->move_candidate(static_cast<int>(*winner), 0);
   MarkRerankedCandidate(segment->mutable_candidate(0));
   return true;
+}
+
+bool ApplyBatchOrder(converter::Segment* segment,
+                     const ai_ranker::BatchSegmentResult& result,
+                     double minimum_confidence, bool allow_promotion = true) {
+  if (result.candidate_order.empty()) {
+    return allow_promotion && ApplyWinner(segment, result, minimum_confidence);
+  }
+  const std::string first = "c" + std::to_string(
+      allow_promotion ? EligibleWinner(segment, result, minimum_confidence).value_or(0)
+                      : 0);
+  if (std::find(result.candidate_order.begin(), result.candidate_order.end(), first) ==
+      result.candidate_order.end()) {
+    return false;
+  }
+  std::vector<ai_ranker::RankedCandidate> order{{first, 0.0, 1}};
+  for (const auto& id : result.candidate_order) {
+    if (id != first) order.push_back({id, 0.0, static_cast<int>(order.size() + 1)});
+  }
+  return ApplySelectedPermutation(segment, order, SelectDistinctCandidateSurfaces(*segment));
 }
 
 }  // namespace
@@ -1120,11 +1148,28 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
     return user_dict_applied;
   }
 
-  // Respect explicit human segment-boundary adjustments (Shift+Left/Right).
-  // Once the user resizes segments to fix a conversion unit, never override
-  // their boundary/candidate choice with AI reranking.
   if (segments->resized()) {
-    return user_dict_applied;
+    const int index = request.options().fumiori_correction_segment;
+    if (index < 0 || static_cast<size_t>(index) >= segments->conversion_segments_size() ||
+        request.incognito_mode()) {
+      return user_dict_applied;
+    }
+    auto* segment = segments->mutable_conversion_segment(index);
+    if (segment->segment_type() == converter::Segment::FIXED_VALUE ||
+        segment->candidates_size() < 2) {
+      return user_dict_applied;
+    }
+    const auto batch = BuildBatchSegmentInput(
+        *segments, index, request.context().preceding_text().empty()
+                              ? segments->history_value()
+                              : request.context().preceding_text(),
+        request.context().following_text(), &request.composer());
+    if (batch.candidates.size() < 2) return user_dict_applied;
+    std::vector<ai_ranker::BatchSegmentResult> results;
+    ai_ranker::Client client(pipe_name_);
+    return (client.RankBatch({batch}, 120, &results) && results.size() == 1 &&
+            ApplyBatchOrder(segment, results.front(), kBatchHighConfidence, false)) ||
+           user_dict_applied;
   }
 
   std::string preceding_text(request.context().preceding_text());
@@ -1209,21 +1254,21 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
         initial_results.begin(), initial_results.end(), [&](const auto& result) {
           return result.id == batch[batch_index].id;
         });
-    if (result_it == initial_results.end() ||
-        result_it->confidence < kBatchHighConfidence) {
+    auto* segment = segments->mutable_conversion_segment(batch_segment_indices[batch_index]);
+    if (result_it != initial_results.end()) {
+      segment->set_correction_score_gap(result_it->score_gap);
+    }
+    if (result_it == initial_results.end() || result_it->confidence < kBatchHighConfidence) {
       retry_indices.push_back(batch_index);
       continue;
     }
-    const size_t segment_index = batch_segment_indices[batch_index];
     any_reordered =
-        ApplyWinner(segments->mutable_conversion_segment(segment_index),
-                    *result_it, kBatchHighConfidence) || any_reordered;
+        ApplyBatchOrder(segment, *result_it, kBatchHighConfidence) || any_reordered;
   }
 
   // Only uncertain segments pay for a second pass.  They are rebuilt in
   // composition order so each later retry can see earlier winners.
   for (const size_t batch_index : retry_indices) {
-    if (RemainingBudgetMs(deadline) <= 0) break;
     const size_t segment_index = batch_segment_indices[batch_index];
     converter::Segment* segment =
         segments->mutable_conversion_segment(segment_index);
@@ -1235,12 +1280,22 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
         BuildBatchSegmentInput(*segments, segment_index, preceding_text,
                                trailing_text)};
     std::vector<ai_ranker::BatchSegmentResult> retry_results;
-    if (!client.RankBatch(retry, RemainingBudgetMs(deadline), &retry_results) ||
-        retry_results.size() != 1) {
-      continue;
+    if (client.RankBatch(retry, RemainingBudgetMs(deadline), &retry_results) &&
+        retry_results.size() == 1) {
+      if (retry_results[0].score_gap) {
+        segment->set_correction_score_gap(retry_results[0].score_gap);
+      }
+      any_reordered =
+          ApplyBatchOrder(segment, retry_results[0], kRetryMinimumConfidence) || any_reordered;
+    } else {
+      const auto initial = std::find_if(
+          initial_results.begin(), initial_results.end(),
+          [&](const auto& result) { return result.id == batch[batch_index].id; });
+      if (initial != initial_results.end()) {
+        any_reordered =
+            ApplyBatchOrder(segment, *initial, kBatchHighConfidence) || any_reordered;
+      }
     }
-    any_reordered = ApplyWinner(segment, retry_results[0],
-                                kRetryMinimumConfidence) || any_reordered;
   }
 
   return any_reordered || user_dict_applied;

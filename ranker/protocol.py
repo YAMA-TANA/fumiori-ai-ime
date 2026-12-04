@@ -269,6 +269,9 @@ def validate_response(message: Any, request: Dict[str, Any]) -> Dict[str, Any]:
     return {"request_id": request["request_id"], "candidates": normalized}
 
 
+BATCH_SCORE_GAP_REQUEST_PREFIX = "focus-"
+
+
 def validate_batch_response(
     message: Any, request: Dict[str, Any]
 ) -> Dict[str, Any]:
@@ -290,12 +293,13 @@ def validate_batch_response(
 
     seen = set()
     normalized: List[Dict[str, Any]] = []
+    required = {"id", "winner_id", "confidence"}
+    allow_gap = request["request_id"].startswith(BATCH_SCORE_GAP_REQUEST_PREFIX)
+    allowed = required | ({"score_gap", "candidate_order"} if allow_gap else set())
     for item in items:
-        if not isinstance(item, dict) or set(item) != {
-            "id", "winner_id", "confidence"
-        }:
+        if not isinstance(item, dict) or not required <= item.keys() <= allowed:
             raise ProtocolError(
-                "batch response segment fields must be exactly id,winner_id,confidence"
+                "batch response contains missing or unexpected segment fields"
             )
         segment_id = _string(item["id"], "response.segment.id", max_bytes=64)
         winner_id = _string(item["winner_id"], "response.winner_id", max_bytes=128)
@@ -318,6 +322,21 @@ def validate_batch_response(
             "winner_id": winner_id,
             "confidence": float(confidence),
         })
+        if "score_gap" in item:
+            gap = item["score_gap"]
+            if type(gap) is not int or not 0 <= gap <= 1_000_000_000:
+                raise ProtocolError("batch response score_gap must be a nonnegative integer")
+            normalized[-1]["score_gap"] = gap
+        if "candidate_order" in item:
+            order = item["candidate_order"]
+            if (
+                not isinstance(order, list)
+                or len(order) != len(expected[segment_id])
+                or any(not isinstance(candidate, str) for candidate in order)
+                or set(order) != expected[segment_id]
+            ):
+                raise ProtocolError("batch response candidate_order must rank each input ID")
+            normalized[-1]["candidate_order"] = order
     if seen != set(expected):
         raise ProtocolError("batch response omitted a segment")
     return {"request_id": request["request_id"], "segments": normalized}

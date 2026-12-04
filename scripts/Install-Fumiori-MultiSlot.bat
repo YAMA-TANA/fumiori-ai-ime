@@ -1,5 +1,6 @@
 @echo off
 setlocal
+echo Fumiori AI IME 2.4.5 beta setup
 set "CHECK_ONLY="
 if /i "%~1"=="-CheckOnly" set "CHECK_ONLY=-CheckOnly"
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0install-multislot.ps1" %CHECK_ONLY%

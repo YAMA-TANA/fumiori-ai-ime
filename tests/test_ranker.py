@@ -190,9 +190,26 @@ class RankerTests(unittest.TestCase):
             "segments": [{"id": "s0", "winner_id": "c1", "confidence": 0.81}],
         }
         self.assertEqual(validate_batch_response(response, normalized), response)
+        with_gap = {
+            **response,
+            "segments": [{**response["segments"][0], "score_gap": 0}],
+        }
+        with self.assertRaises(ProtocolError):
+            validate_batch_response(with_gap, normalized)
+        normalized["request_id"] = with_gap["request_id"] = "focus-batch-protocol"
+        self.assertEqual(validate_batch_response(with_gap, normalized), with_gap)
+        with_gap["segments"][0]["candidate_order"] = ["c1", "c0"]
+        self.assertEqual(validate_batch_response(with_gap, normalized), with_gap)
+        with_gap["segments"][0]["candidate_order"] = ["c1", "c1"]
+        with self.assertRaises(ProtocolError):
+            validate_batch_response(with_gap, normalized)
+        with_gap["segments"][0]["candidate_order"] = ["c1", "c0"]
+        with_gap["segments"][0]["score_gap"] = -1
+        with self.assertRaises(ProtocolError):
+            validate_batch_response(with_gap, normalized)
         with self.assertRaises(ProtocolError):
             validate_batch_response({
-                "request_id": "batch-protocol",
+                "request_id": normalized["request_id"],
                 "segments": [{
                     "id": "s0", "winner_id": "c1", "confidence": 0.81,
                     "score": 1.0,

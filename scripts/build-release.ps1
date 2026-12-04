@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
-  [string]$ProductVersion = '2.4.0.0',
-  [string]$ReleaseLabel = '2.4.0-beta',
+  [string]$ProductVersion = '2.4.5.0',
+  [string]$ReleaseLabel = '2.4.5-beta',
   [switch]$SkipMozcDependencies
 )
 

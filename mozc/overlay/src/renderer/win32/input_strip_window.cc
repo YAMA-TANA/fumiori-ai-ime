@@ -9,6 +9,7 @@
 #include <wil/resource.h>
 
 #include "base/util.h"
+#include "base/win32/input_strip_diagnostics.h"
 #include "base/win32/wide_char.h"
 
 namespace mozc::renderer::win32 {
@@ -93,7 +94,13 @@ RECT InputStripWindow::Update(const commands::Preedit::InputStrip& strip,
                               const RECT& caret, const RECT& work_area, int dpi,
                               const RECT* candidate) {
   const size_t length = Util::CharsLen(strip.reading()) + Util::CharsLen(strip.pending_romaji());
-  if (length == 0 || length > 256 || !Create()) {
+  if (length == 0 || length > 256) {
+    InputStripDebug(L"Renderer strip text length out of range");
+    Hide();
+    return {};
+  }
+  if (!Create()) {
+    InputStripDebug(L"Renderer window creation failed", HRESULT_FROM_WIN32(::GetLastError()));
     Hide();
     return {};
   }
@@ -104,13 +111,18 @@ RECT InputStripWindow::Update(const commands::Preedit::InputStrip& strip,
                                  px(std::max(216, kLabelEnd + kCell * cells + 12)));
   const int height = px(kHeight);
   if (width < px(160) || height > work_area.bottom - work_area.top) {
+    InputStripDebug(L"Renderer insufficient space for strip");
     Hide();
     return {};
   }
   const RECT bounds = PositionStrip(caret, work_area, width, height, px(5), candidate);
   strip_ = strip;
-  SetWindowPos(window_, HWND_TOPMOST, bounds.left, bounds.top, width, height,
-               SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  if (!SetWindowPos(window_, HWND_TOPMOST, bounds.left, bounds.top, width, height,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
+    InputStripDebug(L"Renderer SetWindowPos failed", HRESULT_FROM_WIN32(::GetLastError()));
+    Hide();
+    return {};
+  }
   InvalidateRect(window_, nullptr, FALSE);
   return bounds;
 }

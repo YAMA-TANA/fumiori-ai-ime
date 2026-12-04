@@ -60,9 +60,13 @@ mozc_win32_cc_prod_binary(
     ],
     deps = [
         ":win32_renderer_main_resources",
+        ":win32_dpi_util",
         ":win32_server",
+        ":window_manager",
         "//base/win32:scoped_com",
         "//base/win32:winmain",
+        "//bazel/win32:user32",
+        "//protocol:commands_cc_proto",
         "//renderer:init_mozc_renderer",
     ],
 )
@@ -268,6 +272,7 @@ mozc_cc_library(
         ":win32_renderer_util",
         "//base:coordinates",
         "//base:util",
+        "//base/win32:input_strip_diagnostics",
         "//base/win32:wide_char",
         "//base/win32:win_util",
         "//bazel/win32:gdi32",

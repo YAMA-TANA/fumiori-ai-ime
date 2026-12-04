@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import threading
 import tkinter as tk
@@ -988,6 +989,15 @@ class SettingsWindow:
         ).pack(fill=tk.X, pady=(4, 8))
         self._button(perf, "最新状態に更新", self._refresh_diagnostics, False).pack(anchor=tk.W)
 
+        if sys.platform == "win32":
+            strip = self._card(
+                body, "入力補助バー",
+                "サンプルの入力補助バーをマウスポインターの近くに5秒間表示します。",
+            )
+            self._button(strip, "入力補助バーをテスト表示", self._preview_input_strip, False).pack(
+                anchor=tk.W
+            )
+
         card = self._card(
             body, "収集しない設計",
             "入力内容、前後の文脈、変換候補、利用統計、端末情報を外部へ送信・収集しません。ネット接続なしでもAI変換できます。",
@@ -1004,6 +1014,33 @@ class SettingsWindow:
             anchor=tk.W, pady=(8, 0)
         )
         self._refresh_diagnostics()
+
+    def _preview_input_strip(self) -> None:
+        renderer = ROOT.parent / "mozc_renderer.exe"
+        if not getattr(sys, "frozen", False):
+            outputs = ROOT / "build" / "mozc-src" / "src" / "bazel-out"
+            renderer = max(
+                outputs.glob("*/bin/renderer/win32/win32_renderer_main.exe"),
+                key=lambda path: path.stat().st_mtime_ns,
+                default=renderer,
+            )
+        try:
+            preview = subprocess.Popen([str(renderer), "--fumiori-input-strip-preview"])
+        except OSError:
+            self.status_text.set("入力補助バーの描画プログラムを起動できませんでした。")
+            return
+
+        def check_preview() -> None:
+            result = preview.poll()
+            if result is None:
+                self.root.after(250, check_preview)
+            elif result == 0:
+                self.status_text.set("入力補助バーのテスト表示が終了しました。")
+            else:
+                self.status_text.set("入力補助バーを表示できませんでした。")
+
+        self.status_text.set("入力補助バーのテスト表示を実行中です。")
+        self.root.after(250, check_preview)
 
     def _refresh_diagnostics(self) -> None:
         status_path = product_data_dir() / "ai_ime_status.json"

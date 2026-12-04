@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstring>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -293,7 +294,9 @@ bool ParseBatchResponse(
   static const std::regex item(
       "\\{\\\"id\\\":\\\"([A-Za-z0-9_.:-]+)\\\","
       "\\\"winner_id\\\":\\\"([A-Za-z0-9_.:-]+)\\\","
-      "\\\"confidence\\\":((?:0|1)(?:\\.[0-9]+)?)\\}");
+      "\\\"confidence\\\":((?:0|1)(?:\\.[0-9]+)?)"
+      "(?:,\\\"score_gap\\\":([0-9]{1,10}))?"
+      R"rx((?:,"candidate_order":\[("[A-Za-z0-9_.:-]+"(?:,"[A-Za-z0-9_.:-]+")*)\])?\})rx");
   std::set<std::string> seen;
   std::vector<BatchSegmentResult> parsed;
   size_t cursor = 0;
@@ -307,18 +310,38 @@ bool ParseBatchResponse(
     const std::string segment_id = match[1].str();
     const std::string winner_id = match[2].str();
     double confidence = 0.0;
+    std::optional<int> score_gap;
     try {
       confidence = std::stod(match[3].str());
+      if (match[4].matched) score_gap = std::stoi(match[4].str());
     } catch (...) {
       return false;
     }
     const auto allowed_it = allowed.find(segment_id);
     if (allowed_it == allowed.end() || !seen.insert(segment_id).second ||
         !allowed_it->second.count(winner_id) || !std::isfinite(confidence) ||
-        confidence < 0.0 || confidence > 1.0) {
+        confidence < 0.0 || confidence > 1.0 ||
+        (score_gap && (*score_gap > 1000000000 ||
+                       !request_id.starts_with("focus-")))) {
       return false;
     }
-    parsed.push_back({segment_id, winner_id, confidence});
+    std::vector<std::string> candidate_order;
+    if (match[5].matched) {
+      if (!request_id.starts_with("focus-")) return false;
+      std::istringstream order(match[5].str());
+      std::set<std::string> ordered_ids;
+      std::string quoted;
+      while (std::getline(order, quoted, ',')) {
+        const std::string id = quoted.substr(1, quoted.size() - 2);
+        if (!allowed_it->second.count(id) || !ordered_ids.insert(id).second) {
+          return false;
+        }
+        candidate_order.push_back(id);
+      }
+      if (ordered_ids != allowed_it->second) return false;
+    }
+    parsed.push_back({segment_id, winner_id, confidence, score_gap,
+                      std::move(candidate_order)});
     cursor += static_cast<size_t>(match.length());
     if (cursor < list.size()) {
       if (list[cursor] != ',') return false;
@@ -349,6 +372,10 @@ bool BuildBatchPayload(
   }
 
   *request_id = NextRequestId();
+  // Older rankers echo the request ID and omit the optional score gap.
+  if (std::strcmp(inference_trigger, "explicit") == 0) {
+    request_id->insert(0, "focus-");
+  }
   allowed->clear();
   std::ostringstream json;
   json << "{\"request_id\":\"" << *request_id

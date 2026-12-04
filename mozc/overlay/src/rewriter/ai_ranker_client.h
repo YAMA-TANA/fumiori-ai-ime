@@ -1,6 +1,7 @@
 #ifndef MOZC_REWRITER_AI_RANKER_CLIENT_H_
 #define MOZC_REWRITER_AI_RANKER_CLIENT_H_
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -43,6 +44,8 @@ struct BatchSegmentResult {
   std::string id;
   std::string winner_id;
   double confidence = 0.0;
+  std::optional<int> score_gap;
+  std::vector<std::string> candidate_order;
 };
 
 class Client {
@@ -67,7 +70,7 @@ class Client {
             std::vector<RankedCandidate>* ranked) const;
 
   // Rank all conversion segments in one compact request.  The response only
-  // contains one winner and confidence per segment.
+  // contains one winner, confidence and an optional score gap per segment.
   bool RankBatch(const std::vector<BatchSegmentInput>& segments,
                  int timeout_ms,
                  std::vector<BatchSegmentResult>* results) const;
