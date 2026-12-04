@@ -364,10 +364,13 @@ def evaluate_custom_instruction_benchmark(
 
 
 def test_custom_instruction_50_benchmark() -> None:
-    ranker = OnnxDualEncoderIMEReranker(
-        settings={"compute_mode": "auto", "document_domain": "custom"},
-        candidate_warmup_limit=0,
-    )
+    try:
+        ranker = OnnxDualEncoderIMEReranker(
+            settings={"compute_mode": "auto", "document_domain": "custom"},
+            candidate_warmup_limit=0,
+        )
+    except (FileNotFoundError, ImportError) as exc:
+        pytest.skip(f"Dual-Encoder ONNX model unavailable in CI: {exc}")
     if not hasattr(ranker, "set_custom_instruction"):
         pytest.skip("set_custom_instruction not implemented yet")
     result = evaluate_custom_instruction_benchmark(ranker)
