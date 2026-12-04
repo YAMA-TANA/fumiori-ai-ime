@@ -12,7 +12,7 @@ import math
 from typing import Any, Dict, List
 
 MAX_CANDIDATES = 512
-MAX_SEGMENTS = 6
+MAX_SEGMENTS = 24
 MAX_CANDIDATES_PER_SEGMENT = 10
 MAX_BATCH_CANDIDATES = MAX_SEGMENTS * MAX_CANDIDATES_PER_SEGMENT
 MAX_TEXT_BYTES = 32_768
@@ -72,12 +72,12 @@ def validate_request(message: Any) -> Dict[str, Any]:
         else "interactive"
     )
     if inference_trigger not in {
-        "explicit", "interactive", "prefetch",
-        "context_prefetch", "candidate_prefetch",
+        "explicit", "interactive", "realtime", "prefetch",
+        "context_prefetch", "candidate_prefetch", "feedback",
     }:
         raise ProtocolError(
-            "inference_trigger must be explicit, interactive, prefetch, "
-            "context_prefetch, or candidate_prefetch"
+            "inference_trigger must be explicit, interactive, realtime, prefetch, "
+            "context_prefetch, candidate_prefetch, or feedback"
         )
     reading = _string(message["read"], "read", max_bytes=512)
     candidates = message["candidates"]
@@ -143,12 +143,12 @@ def validate_batch_request(message: Any) -> Dict[str, Any]:
         message["inference_trigger"], "inference_trigger", max_bytes=32
     )
     if inference_trigger not in {
-        "explicit", "interactive", "prefetch",
-        "context_prefetch", "candidate_prefetch",
+        "explicit", "interactive", "realtime", "prefetch",
+        "context_prefetch", "candidate_prefetch", "feedback",
     }:
         raise ProtocolError(
-            "inference_trigger must be explicit, interactive, prefetch, "
-            "context_prefetch, or candidate_prefetch"
+            "inference_trigger must be explicit, interactive, realtime, prefetch, "
+            "context_prefetch, candidate_prefetch, or feedback"
         )
 
     segments = message["segments"]

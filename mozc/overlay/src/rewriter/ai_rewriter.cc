@@ -4,7 +4,13 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <sstream>
 #include <string>
+#include <sys/stat.h>
 #include <utility>
 #include <vector>
 
@@ -44,14 +50,244 @@ int RemainingBudgetMs(const Clock::time_point& deadline) {
 }
 
 bool IsRerankableSegment(const converter::Segment& segment) {
-  return segment.segment_type() == converter::Segment::FREE ||
-         segment.segment_type() == converter::Segment::FIXED_BOUNDARY;
+  // Never overwrite segments whose boundaries were explicitly fixed/resized
+  // by the user, or whose rank-1 candidate comes from the user dictionary.
+  if (segment.segment_type() != converter::Segment::FREE) {
+    return false;
+  }
+  if (segment.candidates_size() > 0 &&
+      (segment.candidate(0).attributes &
+       converter::Attribute::USER_DICTIONARY)) {
+    return false;
+  }
+  return true;
 }
 
 bool SegmentContainsSurface(const converter::Segment& segment,
                             absl::string_view value) {
   for (size_t i = 0; i < segment.candidates_size(); ++i) {
     if (segment.candidate(i).value == value) return true;
+  }
+  return false;
+}
+
+// Lightweight mtime-cached loader for %LOCALAPPDATA%\YamatanaAIIME\user_dictionary.json
+// so words added from Fumiori's modern Dictionary UI appear immediately in both
+// live conversion and explicit conversion without restarting Mozc.
+class LocalUserDictionaryCache {
+ public:
+  std::vector<std::string> Lookup(absl::string_view reading) {
+    RefreshIfNeeded();
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = entries_.find(std::string(reading));
+    if (it == entries_.end()) return {};
+    return it->second;
+  }
+
+ private:
+  static std::string ResolvePath() {
+    if (const char* override_path = std::getenv("YAMATANA_USER_DICT_PATH")) {
+      if (override_path[0] != '\0') return std::string(override_path);
+    }
+#ifdef _WIN32
+    if (const char* local_app_data = std::getenv("LOCALAPPDATA")) {
+      if (local_app_data[0] != '\0') {
+        return std::string(local_app_data) +
+               "\\YamatanaAIIME\\user_dictionary.json";
+      }
+    }
+#endif
+    return {};
+  }
+
+  static bool ReadJsonStringField(const std::string& content, size_t start,
+                                  size_t end, const char* key,
+                                  std::string* out) {
+    const std::string needle = std::string("\"") + key + "\"";
+    const size_t pos = content.find(needle, start);
+    if (pos == std::string::npos || pos >= end) return false;
+    const size_t colon = content.find(':', pos + needle.size());
+    if (colon == std::string::npos || colon >= end) return false;
+    const size_t q1 = content.find('"', colon + 1);
+    if (q1 == std::string::npos || q1 >= end) return false;
+    std::string decoded;
+    for (size_t i = q1 + 1; i < end; ++i) {
+      const char c = content[i];
+      if (c == '\\' && i + 1 < end) {
+        const char next = content[++i];
+        if (next == '"' || next == '\\' || next == '/') {
+          decoded.push_back(next);
+        } else if (next == 'n') {
+          decoded.push_back('\n');
+        } else if (next == 't') {
+          decoded.push_back('\t');
+        } else if (next == 'u' && i + 4 < end) {
+          unsigned int cp = 0;
+          bool ok = true;
+          for (int k = 1; k <= 4; ++k) {
+            const char h = content[i + k];
+            cp <<= 4;
+            if (h >= '0' && h <= '9') cp |= (h - '0');
+            else if (h >= 'a' && h <= 'f') cp |= (h - 'a' + 10);
+            else if (h >= 'A' && h <= 'F') cp |= (h - 'A' + 10);
+            else { ok = false; break; }
+          }
+          if (ok) {
+            i += 4;
+            if (cp < 0x80) {
+              decoded.push_back(static_cast<char>(cp));
+            } else if (cp < 0x800) {
+              decoded.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+              decoded.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            } else {
+              decoded.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+              decoded.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+              decoded.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            }
+          }
+        }
+      } else if (c == '"') {
+        *out = std::move(decoded);
+        return true;
+      } else {
+        decoded.push_back(c);
+      }
+    }
+    return false;
+  }
+
+  void RefreshIfNeeded() {
+    const auto now = Clock::now();
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (checked_once_ &&
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              now - last_checked_)
+                  .count() < 500) {
+        return;
+      }
+      last_checked_ = now;
+      checked_once_ = true;
+    }
+    const std::string path = ResolvePath();
+    if (path.empty()) return;
+    struct stat st {};
+    if (stat(path.c_str(), &st) != 0) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!entries_.empty()) {
+        entries_.clear();
+        last_mtime_ = 0;
+        last_size_ = 0;
+      }
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (path == last_path_ && st.st_mtime == last_mtime_ &&
+          static_cast<size_t>(st.st_size) == last_size_) {
+        return;
+      }
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) return;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string content = ss.str();
+    std::map<std::string, std::vector<std::string>> parsed;
+    const size_t entries_pos = content.find("\"entries\"");
+    if (entries_pos != std::string::npos) {
+      size_t cursor = content.find('[', entries_pos);
+      while (cursor != std::string::npos && cursor < content.size()) {
+        const size_t obj_start = content.find('{', cursor);
+        if (obj_start == std::string::npos) break;
+        const size_t obj_end = content.find('}', obj_start + 1);
+        if (obj_end == std::string::npos) break;
+        std::string reading;
+        std::string word;
+        if (ReadJsonStringField(content, obj_start, obj_end, "reading",
+                                &reading) &&
+            ReadJsonStringField(content, obj_start, obj_end, "word", &word) &&
+            !reading.empty() && !word.empty()) {
+          auto& bucket = parsed[reading];
+          if (std::find(bucket.begin(), bucket.end(), word) == bucket.end()) {
+            bucket.push_back(word);
+          }
+        }
+        cursor = obj_end + 1;
+      }
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    entries_ = std::move(parsed);
+    last_path_ = path;
+    last_mtime_ = st.st_mtime;
+    last_size_ = static_cast<size_t>(st.st_size);
+  }
+
+  std::mutex mutex_;
+  bool checked_once_ = false;
+  Clock::time_point last_checked_{};
+  std::string last_path_;
+  time_t last_mtime_ = 0;
+  size_t last_size_ = 0;
+  std::map<std::string, std::vector<std::string>> entries_;
+};
+
+LocalUserDictionaryCache& SharedUserDictionary() {
+  static LocalUserDictionaryCache* const cache = new LocalUserDictionaryCache();
+  return *cache;
+}
+
+bool ApplyLocalUserDictionary(Segments* segments) {
+  if (segments == nullptr) return false;
+  bool modified = false;
+  for (size_t i = 0; i < segments->conversion_segments_size(); ++i) {
+    converter::Segment* segment = segments->mutable_conversion_segment(i);
+    if (segment == nullptr || segment->candidates_size() == 0) continue;
+    const std::vector<std::string> words =
+        SharedUserDictionary().Lookup(segment->key());
+    if (words.empty()) continue;
+    // Insert highest-priority user word at rank 0 (or move existing candidate).
+    for (auto it = words.rbegin(); it != words.rend(); ++it) {
+      const std::string& word = *it;
+      int existing = -1;
+      for (size_t c = 0; c < segment->candidates_size(); ++c) {
+        if (segment->candidate(c).value == word) {
+          existing = static_cast<int>(c);
+          break;
+        }
+      }
+      if (existing == 0) {
+        segment->mutable_candidate(0)->attributes |=
+            converter::Attribute::USER_DICTIONARY;
+        continue;
+      }
+      if (existing > 0) {
+        segment->move_candidate(existing, 0);
+        segment->mutable_candidate(0)->attributes |=
+            converter::Attribute::USER_DICTIONARY;
+        modified = true;
+      } else {
+        converter::Candidate* cand = segment->insert_candidate(0);
+        *cand = segment->candidate(1);
+        cand->key = std::string(segment->key());
+        cand->content_key = cand->key;
+        cand->value = word;
+        cand->content_value = word;
+        cand->attributes |= converter::Attribute::USER_DICTIONARY;
+        modified = true;
+      }
+    }
+  }
+  return modified;
+}
+
+bool SegmentHasWidthOrAsciiAlternative(const converter::Segment& segment) {
+  for (size_t i = 0; i < segment.candidates_size() && i < 10; ++i) {
+    const absl::string_view v = segment.candidate(i).value;
+    if (Util::ContainsScriptType(v, Util::ALPHABET) ||
+        Util::ContainsScriptType(v, Util::NUMBER)) {
+      return true;
+    }
   }
   return false;
 }
@@ -444,6 +680,44 @@ std::vector<ai_ranker::BatchSegmentInput> BuildNextContextPrefetchBatch(
            std::move(following), "", std::move(marker_candidates)}};
 }
 
+std::vector<ai_ranker::BatchSegmentInput> BuildUserFeedbackBatch(
+    const ConversionRequest& request, const Segments& segments) {
+  std::string base_preceding(request.context().preceding_text());
+  if (base_preceding.empty()) {
+    base_preceding = segments.history_value();
+  }
+  std::string base_following(request.context().following_text());
+  std::vector<ai_ranker::BatchSegmentInput> feedback;
+  for (size_t index = 0; index < segments.conversion_segments_size(); ++index) {
+    const converter::Segment& segment = segments.conversion_segment(index);
+    if (segment.candidates_size() < 2) continue;
+    const converter::Candidate& committed = segment.candidate(0);
+    // If the user committed a candidate OTHER than an AI-promoted RERANKED
+    // candidate, treat this as an explicit human override and teach the AI.
+    if (committed.attributes & converter::Attribute::RERANKED) continue;
+    std::string rejected_value;
+    for (size_t c = 1; c < segment.candidates_size(); ++c) {
+      if (segment.candidate(c).attributes & converter::Attribute::RERANKED) {
+        rejected_value = std::string(segment.candidate(c).value);
+        break;
+      }
+    }
+    if (rejected_value.empty() || rejected_value == committed.value) continue;
+    std::vector<ai_ranker::CandidateInput> pair = {
+        {"c0", std::string(committed.value), 1},
+        {"c1", std::move(rejected_value), 2},
+    };
+    feedback.push_back({
+        "fb" + std::to_string(index),
+        ContextBeforeSegment(segments, index, base_preceding),
+        ContextAfterSegment(segments, index, base_following),
+        std::string(segment.key().data(), segment.key().size()),
+        std::move(pair),
+    });
+  }
+  return feedback;
+}
+
 std::string MakeNextContextPrefetchKey(const ConversionRequest& request,
                                        const Segments& segments) {
   std::string key = ContextAfterCommit(request, segments);
@@ -643,34 +917,126 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
     return false;
   }
 
+  // Immediately inject any user-registered words from Fumiori's local user
+  // dictionary so newly added entries work in 0 ms without restarting Mozc.
+  const bool user_dict_applied = ApplyLocalUserDictionary(segments);
+
   if (request.options().used_in_predictor_realtime_conversion &&
       request.options().skip_slow_rewriters) {
-    // The composition is still changing here.  Only candidate vectors are
-    // valid to prefetch on this path.  Context vectors are started from
-    // Finish(), after the current conversion has actually been committed.
-    const std::vector<ai_ranker::BatchSegmentInput> prefetch =
-        BuildPrefetchBatch(*segments, request.context().preceding_text(),
-                           request.context().following_text());
-    if (!prefetch.empty()) {
-      ai_ranker::Client client(pipe_name_);
-      const std::string candidate_key = MakeCandidatePrefetchKey(
-          *segments, request.context().preceding_text(),
-          request.context().following_text());
-      bool send_candidates = false;
-      {
-        std::lock_guard<std::mutex> lock(prefetch_mutex_);
-        send_candidates = candidate_key != last_candidate_prefetch_key_;
+    // Space-free live conversion + zero-miss prefetch path:
+    // Send the full conversion segments with trigger="realtime".  On a warm
+    // cache the server scores via dot-product in <1ms and returns winners that
+    // we apply immediately (no Space key needed).  On any cache miss the
+    // server asynchronously prefetches BOTH context (including multi-segment
+    // alternatives) and candidates, returning baseline immediately so typing
+    // never blocks.
+    std::string live_preceding(request.context().preceding_text());
+    if (live_preceding.empty()) {
+      live_preceding = segments->history_value();
+    }
+    const std::string live_following(request.context().following_text());
+    std::vector<ai_ranker::BatchSegmentInput> live_batch;
+    std::vector<size_t> live_indices;
+    live_batch.reserve(segments->conversion_segments_size());
+    live_indices.reserve(segments->conversion_segments_size());
+    for (size_t index = 0; index < segments->conversion_segments_size();
+         ++index) {
+      const converter::Segment& segment = segments->conversion_segment(index);
+      if (!IsRerankableSegment(segment) || segment.candidates_size() < 2) {
+        continue;
       }
-      if (send_candidates && client.PrefetchCandidateBatch(prefetch, 25)) {
-        std::lock_guard<std::mutex> lock(prefetch_mutex_);
-        last_candidate_prefetch_key_ = candidate_key;
+      // Avoid mid-keystroke flicker on 1-char readings or user-learned history
+      // candidates during space-free realtime conversion.
+      if (Util::CharsLen(segment.key()) <= 1) {
+        continue;
+      }
+      if (segment.candidate(0).attributes &
+          converter::Attribute::USER_HISTORY_PREDICTION) {
+        continue;
+      }
+      live_batch.push_back(
+          BuildBatchSegmentInput(*segments, index, live_preceding,
+                                 live_following));
+      live_indices.push_back(index);
+    }
+    if (live_batch.empty()) return user_dict_applied;
+    constexpr size_t kMaxBatchSegs = 24;
+    if (live_batch.size() > kMaxBatchSegs) {
+      const size_t drop = live_batch.size() - kMaxBatchSegs;
+      live_batch.erase(live_batch.begin(), live_batch.begin() + drop);
+      live_indices.erase(live_indices.begin(), live_indices.begin() + drop);
+    }
+
+    std::string live_key = live_preceding;
+    live_key.push_back('\x1f');
+    live_key.append(live_following);
+    for (const auto& item : live_batch) {
+      live_key.push_back('\x1e');
+      live_key.append(item.reading);
+      for (const auto& cand : item.candidates) {
+        live_key.push_back('\x1d');
+        live_key.append(cand.value);
       }
     }
-    return false;
+
+    std::vector<ai_ranker::BatchSegmentResult> live_results;
+    bool reused_cached_result = false;
+    {
+      std::lock_guard<std::mutex> lock(prefetch_mutex_);
+      if (live_key == last_realtime_request_key_ &&
+          !last_realtime_results_.empty()) {
+        live_results = last_realtime_results_;
+        reused_cached_result = true;
+      }
+    }
+    if (!reused_cached_result) {
+      ai_ranker::Client client(pipe_name_);
+      if (!client.RankRealtimeBatch(live_batch, 50, &live_results)) {
+        return user_dict_applied;
+      }
+      // Cache only settled/confident results (confidence >= 0.55) or when all
+      // segments returned non-zero confidence; a warming miss (0.50 baseline
+      // with background prefetch queued) must be retried on the next keystroke.
+      bool any_confident = false;
+      for (const auto& res : live_results) {
+        if (res.confidence >= kBatchHighConfidence) {
+          any_confident = true;
+          break;
+        }
+      }
+      if (any_confident) {
+        std::lock_guard<std::mutex> lock(prefetch_mutex_);
+        last_realtime_request_key_ = std::move(live_key);
+        last_realtime_results_ = live_results;
+      }
+    }
+    bool live_reordered = false;
+    for (size_t batch_index = 0; batch_index < live_batch.size();
+         ++batch_index) {
+      const auto result_it = std::find_if(
+          live_results.begin(), live_results.end(),
+          [&](const auto& result) {
+            return result.id == live_batch[batch_index].id;
+          });
+      if (result_it == live_results.end()) continue;
+      const size_t segment_index = live_indices[batch_index];
+      live_reordered =
+          ApplyWinner(segments->mutable_conversion_segment(segment_index),
+                      *result_it, kBatchHighConfidence) ||
+          live_reordered;
+    }
+    return live_reordered || user_dict_applied;
   }
 
   if (request.options().skip_slow_rewriters) {
-    return false;
+    return user_dict_applied;
+  }
+
+  // Respect explicit human segment-boundary adjustments (Shift+Left/Right).
+  // Once the user resizes segments to fix a conversion unit, never override
+  // their boundary/candidate choice with AI reranking.
+  if (segments->resized()) {
+    return user_dict_applied;
   }
 
   std::string preceding_text(request.context().preceding_text());
@@ -682,16 +1048,17 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
       !trailing_text.empty() || segments->conversion_segments_size() > 1;
   const bool has_internal_phrase_context =
       segments->conversion_segments_size() == 1 &&
-      HasCandidateInternalPhraseContext(segments->conversion_segment(0));
+      (HasCandidateInternalPhraseContext(segments->conversion_segment(0)) ||
+       SegmentHasWidthOrAsciiAlternative(segments->conversion_segment(0)));
   // Preserve the conservative single-word/no-context behavior, but do not
   // disable AI for an entire sentence just because nothing was committed
-  // before the current composition.  Later conversion segments, or the
-  // competing whole-phrase surfaces of a long collapsed segment, provide real
-  // context even when the host application exposes no surrounding document
+  // before the current composition.  Later conversion segments, competing
+  // whole-phrase surfaces, or modeless width/ASCII alternatives provide real
+  // signals even when the host application exposes no surrounding document
   // text.
-  if (preceding_text.empty() && !segments->resized() &&
+  if (preceding_text.empty() &&
       !has_in_composition_context && !has_internal_phrase_context) {
-    return false;
+    return user_dict_applied;
   }
 
   size_t rerankable_segments = 0;
@@ -702,7 +1069,7 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
     }
   }
   if (rerankable_segments == 0) {
-    return false;
+    return user_dict_applied;
   }
 
   const Clock::time_point deadline =
@@ -732,11 +1099,18 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
     batch_segment_indices.push_back(index);
   }
 
-  if (batch.empty()) return false;
+  if (batch.empty()) return user_dict_applied;
+  constexpr size_t kMaxExplicitBatchSegs = 24;
+  if (batch.size() > kMaxExplicitBatchSegs) {
+    const size_t drop = batch.size() - kMaxExplicitBatchSegs;
+    batch.erase(batch.begin(), batch.begin() + drop);
+    batch_segment_indices.erase(batch_segment_indices.begin(),
+                                batch_segment_indices.begin() + drop);
+  }
 
   std::vector<ai_ranker::BatchSegmentResult> initial_results;
   if (!client.RankBatch(batch, RemainingBudgetMs(deadline), &initial_results)) {
-    return false;
+    return user_dict_applied;
   }
 
   std::vector<size_t> retry_indices;
@@ -781,11 +1155,29 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
                                 kRetryMinimumConfidence) || any_reordered;
   }
 
-  return any_reordered;
+  return any_reordered || user_dict_applied;
 }
 
 void AiRewriter::Finish(const ConversionRequest& request,
                         const Segments& segments) const {
+  {
+    std::lock_guard<std::mutex> lock(prefetch_mutex_);
+    last_realtime_request_key_.clear();
+    last_realtime_results_.clear();
+  }
+  ai_ranker::Client client(pipe_name_);
+
+  // 1. Report any explicit human correction (where the user overrode an
+  // AI-promoted candidate) so the ranker learns immediately and never
+  // repeats the mistake.
+  const std::vector<ai_ranker::BatchSegmentInput> feedback =
+      BuildUserFeedbackBatch(request, segments);
+  if (!feedback.empty()) {
+    client.SendFeedbackBatch(feedback, 25);
+  }
+
+  // 2. Prefetch the newly committed context so the next conversion starts
+  // warm with zero cache misses.
   const std::vector<ai_ranker::BatchSegmentInput> prefetch =
       BuildNextContextPrefetchBatch(request, segments);
   if (prefetch.empty()) return;
@@ -797,7 +1189,6 @@ void AiRewriter::Finish(const ConversionRequest& request,
     if (context_key == last_context_prefetch_key_) return;
   }
 
-  ai_ranker::Client client(pipe_name_);
   if (!client.PrefetchContextBatch(prefetch, 25)) return;
   std::lock_guard<std::mutex> lock(prefetch_mutex_);
   last_context_prefetch_key_ = context_key;

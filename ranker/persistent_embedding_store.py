@@ -56,6 +56,19 @@ class PersistentEmbeddingStore:
                 )
                 """
             )
+            self._connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_corrections (
+                    reading TEXT NOT NULL,
+                    context_key TEXT NOT NULL,
+                    preferred_surface TEXT NOT NULL,
+                    rejected_surface TEXT NOT NULL,
+                    hits INTEGER NOT NULL DEFAULT 1,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (reading, context_key)
+                )
+                """
+            )
             # A model update invalidates every old vector.  Removing old
             # generations keeps the user's persistent dictionary bounded.
             self._connection.execute(
@@ -155,6 +168,140 @@ class PersistentEmbeddingStore:
                 self._connection.commit()
         except sqlite3.Error as exc:
             LOG.warning("could not write candidate embedding store: %s", exc)
+
+    def load_recent(self, limit: int = 50_000) -> dict[str, np.ndarray]:
+        """Bulk-load recent vectors into RAM so live ranking never hits disk."""
+        if self._connection is None or limit <= 0:
+            return {}
+        result: dict[str, np.ndarray] = {}
+        try:
+            with self._lock:
+                rows = self._connection.execute(
+                    """
+                    SELECT word, dimension, embedding
+                    FROM candidate_embeddings
+                    WHERE model_key = ?
+                    ORDER BY updated_at DESC
+                    LIMIT ?
+                    """,
+                    (self.model_key, int(limit)),
+                ).fetchall()
+                for word, dimension, blob in rows:
+                    if int(dimension) != self.dimension:
+                        continue
+                    vector = np.frombuffer(blob, dtype=np.float16)
+                    if vector.size != self.dimension:
+                        continue
+                    result[str(word)] = vector.astype(np.float32, copy=True)
+        except sqlite3.Error as exc:
+            LOG.warning("could not bulk-load candidate embedding store: %s", exc)
+        return result
+
+    def record_user_correction(
+        self,
+        reading: str,
+        context_key: str,
+        preferred_surface: str,
+        rejected_surface: str = "",
+    ) -> None:
+        """Persist an explicit human correction so AI never overrides it again."""
+        if self._connection is None or not reading or not preferred_surface:
+            return
+        try:
+            with self._lock:
+                self._connection.execute(
+                    """
+                    INSERT INTO user_corrections
+                    (reading, context_key, preferred_surface, rejected_surface, hits, updated_at)
+                    VALUES (?, ?, ?, ?, 1, ?)
+                    ON CONFLICT(reading, context_key) DO UPDATE SET
+                        preferred_surface = excluded.preferred_surface,
+                        rejected_surface = excluded.rejected_surface,
+                        hits = CASE
+                            WHEN user_corrections.preferred_surface = excluded.preferred_surface
+                            THEN user_corrections.hits + 1
+                            ELSE 1
+                        END,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        str(reading),
+                        str(context_key),
+                        str(preferred_surface),
+                        str(rejected_surface),
+                        time.time(),
+                    ),
+                )
+                self._connection.commit()
+        except sqlite3.Error as exc:
+            LOG.warning("could not record user correction: %s", exc)
+
+    def load_user_corrections(self, limit: int = 5_000) -> dict[tuple[str, str], str]:
+        """Load persisted human corrections into memory."""
+        if self._connection is None or limit <= 0:
+            return {}
+        result: dict[tuple[str, str], str] = {}
+        try:
+            with self._lock:
+                rows = self._connection.execute(
+                    """
+                    SELECT reading, context_key, preferred_surface
+                    FROM user_corrections
+                    ORDER BY updated_at DESC
+                    LIMIT ?
+                    """,
+                    (int(limit),),
+                ).fetchall()
+                for reading, context_key, preferred in rows:
+                    result[(str(reading), str(context_key))] = str(preferred)
+        except sqlite3.Error as exc:
+            LOG.warning("could not load user corrections: %s", exc)
+        return result
+
+    def list_user_corrections_detailed(self, limit: int = 500) -> list[dict[str, Any]]:
+        """Return detailed user correction rows for Settings UI inspection."""
+        if self._connection is None or limit <= 0:
+            return []
+        rows_out: list[dict[str, Any]] = []
+        try:
+            with self._lock:
+                rows = self._connection.execute(
+                    """
+                    SELECT reading, context_key, preferred_surface, rejected_surface, hits, updated_at
+                    FROM user_corrections
+                    ORDER BY updated_at DESC
+                    LIMIT ?
+                    """,
+                    (int(limit),),
+                ).fetchall()
+                for reading, context_key, preferred, rejected, hits, updated_at in rows:
+                    rows_out.append({
+                        "reading": str(reading),
+                        "context_key": str(context_key),
+                        "preferred_surface": str(preferred),
+                        "rejected_surface": str(rejected or ""),
+                        "hits": int(hits or 1),
+                        "updated_at": float(updated_at or 0.0),
+                    })
+        except sqlite3.Error as exc:
+            LOG.warning("could not list user corrections: %s", exc)
+        return rows_out
+
+    def delete_user_correction(self, reading: str, context_key: str) -> bool:
+        """Delete one persisted human correction row."""
+        if self._connection is None:
+            return False
+        try:
+            with self._lock:
+                cur = self._connection.execute(
+                    "DELETE FROM user_corrections WHERE reading = ? AND context_key = ?",
+                    (str(reading), str(context_key)),
+                )
+                self._connection.commit()
+                return cur.rowcount > 0
+        except sqlite3.Error as exc:
+            LOG.warning("could not delete user correction: %s", exc)
+            return False
 
     def count(self) -> int:
         if self._connection is None:

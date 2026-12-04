@@ -1,9 +1,20 @@
 [CmdletBinding()]
-param()
+param(
+    [string]$MsiPath = ""
+)
 
 $ErrorActionPreference = 'Stop'
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$Msi = Join-Path $RepoRoot "release\Yamatana-AI-IME-MOZC-Ver-2.1.0-beta-x64.msi"
+if ($MsiPath) {
+    $Msi = (Resolve-Path -LiteralPath $MsiPath).Path
+} else {
+    $Msi = Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'release') -Filter 'Yamatana-AI-IME-MOZC-Ver-*.msi' -File |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 1 -ExpandProperty FullName
+    if (-not $Msi) {
+        throw "No MSI found under $(Join-Path $RepoRoot 'release')"
+    }
+}
 $UninstallLog = Join-Path $RepoRoot "release\uninstall-clean.log"
 $InstallLog = Join-Path $RepoRoot "release\install-clean.log"
 $StatusResult = Join-Path $RepoRoot "release\install-result.json"
@@ -17,16 +28,22 @@ if (-not $isAdmin) {
     $proc = Start-Process powershell.exe -ArgumentList @(
         "-NoProfile",
         "-ExecutionPolicy", "Bypass",
-        "-File", "`"$scriptPath`""
-    ) -Verb RunAs -PassThru -Wait
+        "-File", "`"$scriptPath`"",
+        "-MsiPath", "`"$Msi`""
+    ) -Verb RunAs -PassThru
+    $proc.WaitForExit()
     exit $proc.ExitCode
 }
 
 Write-Host "=== Yamatana / Fumiori AI IME Clean Reinstall ===" -ForegroundColor Cyan
 
-# 1. Stop processes
+# 1. Stop processes and cache service
 Write-Host "1. Stopping running processes..." -ForegroundColor Cyan
-Get-Process -Name YamatanaAIIME,mozc_server,mozc_renderer -ErrorAction SilentlyContinue | Stop-Process -Force
+$svc = Get-Service -Name 'MozcCacheService' -ErrorAction SilentlyContinue
+if ($svc -and $svc.Status -ne 'Stopped') {
+    Stop-Service -Name 'MozcCacheService' -Force -ErrorAction SilentlyContinue
+}
+Get-Process -Name YamatanaAIIME,mozc_broker,mozc_cache_service,mozc_server,mozc_renderer -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Seconds 2
 
 # 2. Uninstall old product if installed
@@ -70,8 +87,12 @@ if (Test-Path $runtimeExe) {
     $checkCode = $proc.ExitCode
     Write-Host "   Self-test exit code: $checkCode"
     
-    Write-Host "5. Launching background tray..." -ForegroundColor Cyan
+    Write-Host "5. Launching background tray and Mozc broker..." -ForegroundColor Cyan
     Start-Process -FilePath $runtimeExe
+    $brokerExe = "C:\Program Files (x86)\Yamatana AI IME\mozc_broker.exe"
+    if (Test-Path -LiteralPath $brokerExe) {
+        Start-Process -FilePath $brokerExe -ArgumentList "--mode=prelaunch_processes" -WindowStyle Hidden | Out-Null
+    }
 } else {
     Write-Host "   Error: $runtimeExe was not found after installation" -ForegroundColor Red
 }

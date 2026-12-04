@@ -47,6 +47,9 @@
 <?ifndef MozcUniversalInstaller ?>
   <?define MozcUniversalInstaller="" ?>
 <?endif?>
+<?ifndef WixCompression ?>
+  <?define WixCompression="high" ?>
+<?endif?>
 
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
@@ -112,7 +115,7 @@
       WiX partition the payload into embedded cabinets while keeping one MSI.
     -->
     <MediaTemplate CabinetTemplate="Fum{0}.cab" EmbedCab="yes"
-                   CompressionLevel="high" MaximumUncompressedMediaSize="1024" />
+                   CompressionLevel="$(var.WixCompression)" MaximumUncompressedMediaSize="1024" />
 
     <?if $(var.MozcTIP64ArmPath) == "" and $(var.MozcTIP64XPath) == "" and $(var.MozcUniversalInstaller) == "" ?>
       <!--

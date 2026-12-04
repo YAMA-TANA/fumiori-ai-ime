@@ -12,7 +12,7 @@ from typing import Any, Mapping, Optional
 # User-facing name for the GMO-targeted Fumiori build.  Keep the executable,
 # registry, and data-directory identifiers below stable for upgrade support.
 PRODUCT_NAME = "Fumiori AI IME"
-PRODUCT_VERSION = "2.0.10-beta"
+PRODUCT_VERSION = "2.3.2-beta"
 SETTINGS_SCHEMA = 1
 LEGACY_AUTOSTART_VALUE_NAME = "Yamatana-AI-IME"
 WINDOWS_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -29,9 +29,9 @@ DOMAIN_PRESETS = {
 }
 
 COMPUTE_MODES = {
-    "auto": "自動選択（GPU優先、利用できなければCPU）",
-    "gpu": "GPU（高速、対応GPUが必要）",
-    "cpu": "CPU（互換性優先）",
+    "auto": "自動選択（CUDA優先、なければ高速CPU FP16）",
+    "gpu": "GPU（CUDA / DirectML FP16）",
+    "cpu": "CPU（FP16優先、省メモリ時はINT8）",
 }
 
 CONTEXT_LENGTHS = (0, 32, 64, 128, 256, 512)
@@ -46,6 +46,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "document_domain": "general",
     "custom_instruction": "",
     "lexical_grounding": True,
+    "live_conversion": True,
+    "katakana_guard": True,
+    "user_correction_priority": True,
+    "modeless_halfwidth": True,
+    "seamless_english": True,
+    "halfwidth_punctuation": False,
     "compute_mode": "auto",
 }
 
@@ -88,6 +94,28 @@ def normalize_settings(raw: Optional[Mapping[str, Any]]) -> dict[str, Any]:
     result["custom_instruction"] = instruction[:500]
     result["lexical_grounding"] = _as_bool(
         source.get("lexical_grounding"), DEFAULT_SETTINGS["lexical_grounding"]
+    )
+    result["live_conversion"] = _as_bool(
+        source.get("live_conversion"), DEFAULT_SETTINGS["live_conversion"]
+    )
+    result["katakana_guard"] = _as_bool(
+        source.get("katakana_guard"), DEFAULT_SETTINGS["katakana_guard"]
+    )
+    result["user_correction_priority"] = _as_bool(
+        source.get("user_correction_priority"),
+        DEFAULT_SETTINGS["user_correction_priority"],
+    )
+    result["modeless_halfwidth"] = _as_bool(
+        source.get("modeless_halfwidth"),
+        DEFAULT_SETTINGS["modeless_halfwidth"],
+    )
+    result["seamless_english"] = _as_bool(
+        source.get("seamless_english"),
+        DEFAULT_SETTINGS["seamless_english"],
+    )
+    result["halfwidth_punctuation"] = _as_bool(
+        source.get("halfwidth_punctuation"),
+        DEFAULT_SETTINGS["halfwidth_punctuation"],
     )
     compute_mode = str(source.get("compute_mode", DEFAULT_SETTINGS["compute_mode"]))
     result["compute_mode"] = compute_mode if compute_mode in COMPUTE_MODES else "auto"
@@ -192,5 +220,11 @@ def settings_runtime_signature(settings: Mapping[str, Any]) -> tuple[Any, ...]:
         normalized["document_domain"],
         normalized["custom_instruction"],
         normalized["lexical_grounding"],
+        normalized["live_conversion"],
+        normalized["katakana_guard"],
+        normalized["user_correction_priority"],
+        normalized["modeless_halfwidth"],
+        normalized["seamless_english"],
+        normalized["halfwidth_punctuation"],
         normalized["compute_mode"],
     )

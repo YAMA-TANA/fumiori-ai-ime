@@ -66,6 +66,18 @@ class Client {
                  int timeout_ms,
                  std::vector<BatchSegmentResult>* results) const;
 
+  // Cache-only realtime ranking for space-free live conversion.  The server
+  // performs dot-products only when warm and asynchronously queues prefetch
+  // for any missing vectors without blocking the typing path.
+  bool RankRealtimeBatch(const std::vector<BatchSegmentInput>& segments,
+                         int timeout_ms,
+                         std::vector<BatchSegmentResult>* results) const;
+
+  // Notifies the ranker of an explicit human correction on commit so the AI
+  // respects the user's chosen surface on future conversions.
+  bool SendFeedbackBatch(const std::vector<BatchSegmentInput>& segments,
+                         int timeout_ms) const;
+
   // Queues only context-encoder work.  Waits for the server's fast receipt
   // acknowledgment, never for the background model inference.
   bool PrefetchContextBatch(const std::vector<BatchSegmentInput>& segments,

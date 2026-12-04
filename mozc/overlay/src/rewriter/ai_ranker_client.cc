@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -21,7 +22,7 @@ namespace {
 constexpr size_t kMaxResponseBytes = 262144;
 constexpr size_t kMaxRequestBytes = 2097152;
 constexpr size_t kMaxCandidates = 512;
-constexpr size_t kMaxSegments = 6;
+constexpr size_t kMaxSegments = 24;
 constexpr size_t kMaxCandidatesPerSegment = 10;
 
 bool EscapeJson(const std::string& value, std::string* out) {
@@ -163,19 +164,58 @@ bool ReadDeadline(HANDLE pipe, std::string* output, ULONGLONG deadline) {
   return false;
 }
 
-bool ExchangePayload(const std::wstring& pipe_name, const std::string& payload,
-                     int timeout_ms, std::string* response) {
-  if (response == nullptr || timeout_ms <= 0) {
+class PersistentPipeSlot {
+ public:
+  ~PersistentPipeSlot() { CloseLocked(); }
+
+  bool Exchange(const std::wstring& pipe_name, const std::string& payload,
+                int timeout_ms, std::string* response) {
+    if (response == nullptr || timeout_ms <= 0) {
+      return false;
+    }
+    const ULONGLONG deadline =
+        GetTickCount64() + static_cast<ULONGLONG>(timeout_ms);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (pipe_name != pipe_name_) {
+      CloseLocked();
+      pipe_name_ = pipe_name;
+    }
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      if (handle_ == INVALID_HANDLE_VALUE) {
+        handle_ = OpenPipeUntil(pipe_name_, deadline);
+        if (handle_ == INVALID_HANDLE_VALUE) return false;
+      }
+      if (WriteDeadline(handle_, payload, deadline) &&
+          ReadDeadline(handle_, response, deadline)) {
+        return true;
+      }
+      CloseLocked();
+      if (RemainingMs(deadline) == 0) return false;
+    }
     return false;
   }
-  const ULONGLONG deadline =
-      GetTickCount64() + static_cast<ULONGLONG>(timeout_ms);
-  HANDLE pipe = OpenPipeUntil(pipe_name, deadline);
-  if (pipe == INVALID_HANDLE_VALUE) return false;
-  bool ok = WriteDeadline(pipe, payload, deadline);
-  if (ok) ok = ReadDeadline(pipe, response, deadline);
-  CloseHandle(pipe);
-  return ok;
+
+ private:
+  void CloseLocked() {
+    if (handle_ != INVALID_HANDLE_VALUE) {
+      CloseHandle(handle_);
+      handle_ = INVALID_HANDLE_VALUE;
+    }
+  }
+
+  std::mutex mutex_;
+  std::wstring pipe_name_;
+  HANDLE handle_ = INVALID_HANDLE_VALUE;
+};
+
+PersistentPipeSlot& SharedPipeSlot() {
+  static PersistentPipeSlot* const slot = new PersistentPipeSlot();
+  return *slot;
+}
+
+bool ExchangePayload(const std::wstring& pipe_name, const std::string& payload,
+                     int timeout_ms, std::string* response) {
+  return SharedPipeSlot().Exchange(pipe_name, payload, timeout_ms, response);
 }
 
 bool ParseResponse(const std::string& response, const std::string& request_id,
@@ -471,6 +511,18 @@ bool Client::RankBatch(const std::vector<BatchSegmentInput>& segments,
                           results);
 }
 
+bool Client::RankRealtimeBatch(const std::vector<BatchSegmentInput>& segments,
+                               int timeout_ms,
+                               std::vector<BatchSegmentResult>* results) const {
+  return SendBatchRequest(pipe_name_, segments, "realtime", timeout_ms,
+                          results);
+}
+
+bool Client::SendFeedbackBatch(const std::vector<BatchSegmentInput>& segments,
+                               int timeout_ms) const {
+  return SendPrefetchRequest(pipe_name_, segments, "feedback", timeout_ms);
+}
+
 bool Client::PrefetchContextBatch(
     const std::vector<BatchSegmentInput>& segments, int timeout_ms) const {
   return SendPrefetchRequest(pipe_name_, segments, "context_prefetch",
@@ -510,6 +562,14 @@ bool Client::Rank(const std::string&, const std::string&,
 }
 bool Client::RankBatch(const std::vector<BatchSegmentInput>&, int,
                        std::vector<BatchSegmentResult>*) const {
+  return false;
+}
+bool Client::RankRealtimeBatch(const std::vector<BatchSegmentInput>&, int,
+                               std::vector<BatchSegmentResult>*) const {
+  return false;
+}
+bool Client::SendFeedbackBatch(const std::vector<BatchSegmentInput>&,
+                               int) const {
   return false;
 }
 bool Client::PrefetchContextBatch(const std::vector<BatchSegmentInput>&,

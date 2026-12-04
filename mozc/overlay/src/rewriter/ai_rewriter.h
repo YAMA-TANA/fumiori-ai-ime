@@ -3,7 +3,9 @@
 
 #include <string>
 #include <mutex>
+#include <vector>
 
+#include "rewriter/ai_ranker_client.h"
 #include "rewriter/rewriter_interface.h"
 
 namespace mozc {
@@ -44,6 +46,8 @@ class AiRewriter final : public RewriterInterface {
   mutable std::mutex prefetch_mutex_;
   mutable std::string last_context_prefetch_key_;
   mutable std::string last_candidate_prefetch_key_;
+  mutable std::string last_realtime_request_key_;
+  mutable std::vector<ai_ranker::BatchSegmentResult> last_realtime_results_;
 };
 
 }  // namespace mozc

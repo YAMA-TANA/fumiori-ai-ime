@@ -30,6 +30,7 @@ MIN_KANA_SWITCH_DELTA = 1.80
 MIN_KANA_SWITCH_MARGIN = 0.90
 HIGH_CONFIDENCE_MARGIN = 0.75
 READING_IDENTITY_PENALTY = 1.25
+KATAKANA_PASSTHROUGH_PENALTY = 1.60
 
 _CONTEXT_NOISE = set(" \t\r\n、。,.!?！？「」『』（）()［］[]【】{}・:：;；")
 _HARD_CONTEXT_BOUNDARIES = "\r\n。！？!?\u3000"
@@ -52,8 +53,72 @@ _CJK_RE = re.compile(r"[一-龯々〆ヵヶ]")
 _ASCII_ABBREVIATION_RE = re.compile(r"^[A-Z][A-Z0-9+#.-]{1,15}$")
 _NATURAL_KANA_WORDS = {
     "ください", "よろしく", "すごい", "ありがとう", "おはよう", "こんにちは",
-    "こんばんは", "おねがいします", "くださいませ",
+    "こんばんは", "おねがいします", "くださいませ", "すみません", "ごめんなさい",
+    # Functional words, particles, auxiliary/light verbs, and common colloquial prose
+    # that should remain hiragana when Mozc ranks them #1.
+    "し", "して", "した", "する", "いる", "ある", "なる", "ない", "みる",
+    "いく", "くる", "おく", "しまう", "ほしい", "こと", "もの", "ため",
+    "とき", "ところ", "よう", "わけ", "はず", "まま", "ほう", "うち",
+    "ので", "から", "まで", "けど", "けれど", "でも", "のに", "だけ",
+    "しか", "ほど", "くらい", "ぐらい", "など", "より", "ながら", "つつ",
+    "また", "まだ", "もう", "すぐ", "とても", "かなり", "すこし", "ちょっと",
+    "できる", "できた", "できて", "いただき", "いただく", "いたします",
+    "わかる", "わかった", "わかって", "いい", "よい", "うれしい",
+    "なんか", "なんかね", "なんだ", "なんです", "なんですか", "どうなんですか",
+    "とりあえず", "やっぱり", "やはり", "ちゃんと", "しっかり", "めっちゃ",
+    "すごく", "ぜんぜん", "ほんとに", "ほんとうに", "さすがに", "まじで",
+    "なるほど", "そもそも", "ちなみに", "たとえば", "つまり", "ただし",
+    "しかも", "さらに", "むしろ", "おそらく", "たぶん", "きっと", "もちろん",
+    "わざわざ", "せっかく", "うっかり", "ゆっくり", "はっきり", "どんどん",
+    "だんだん", "そろそろ", "いちおう", "ひとまず",
 }
+_FOREIGN_KATAKANA_RE = re.compile(
+    r"(?:ー|ヴ|ティ|ディ|ファ|フィ|フェ|フォ|ウィ|ウェ|ウォ|シェ|ジェ|チェ|ツァ|ツィ|ツェ|ツォ|デュ|トゥ|グァ|クァ)"
+)
+_KATAKANA_INFLECTION_SUFFIXES = (
+    "シタ", "スル", "サレタ", "サレル", "シテ", "シマス", "シマシタ", "セズ",
+    "デス", "マス", "マシタ", "マセン", "ダッタ", "ダロウ", "ナイ", "ナカッタ",
+    "ガ", "ヲ", "ニ", "デ", "ハ", "ト", "モ", "ヤ", "カラ", "マデ", "ノデ", "ダ",
+)
+_COMMON_SHORT_LOANWORDS = {
+    "ライブ", "バグ", "テスト", "モデル", "アプリ", "スマホ", "パソコン", "カメラ",
+    "テレビ", "ラジオ", "ホテル", "カフェ", "アニメ", "マンガ", "ゲーム", "クラス",
+    "プラン", "リスク", "コスト", "タスク", "スキル", "ヒント", "リンク", "メモリ",
+    "バック", "ロック", "ブック", "トップ", "ヒット", "セット", "カット", "ドット",
+    "ビット", "バイト", "サイト", "サイズ", "タイプ", "ガイド", "タイル", "ファイル",
+    "スタイル", "タイトル", "システム", "サンプル", "シンプル", "デジタル", "アナログ",
+    "トラブル", "ログ", "メモ", "デモ", "ミス", "バス", "ガス", "ビル", "ペン",
+    "ビルド", "スコア", "ソース", "フレーム", "リリース", "キャッシュ", "パッチ",
+    "バッチ", "マッチ", "スレッド", "プロセス", "メソッド", "デザイン", "プロジェクト",
+    "ドキュメント", "アルゴリズム", "プロトコル", "オンライン", "オフライン",
+    "リアルタイム", "エンジニア", "バランス", "チャンス", "アクセス", "アドレス",
+    "アイテム", "アイコン", "イベント", "イメージ", "オフィス", "カスタム", "グラフ",
+    "クリック", "クラウド", "クレジット", "コメント", "コンテンツ", "スタンプ",
+    "ステップ", "ストレス", "スペック", "スライド", "セキュア", "セッション",
+    "ソケット", "ソフト", "チャット", "チャンネル", "チケット", "チェック", "テキスト",
+    "トピック", "ドラッグ", "ドロップ", "ネット", "パネル", "パッケージ", "ハッシュ",
+    "バッファ", "プラグイン", "ブラウザ", "ブロック", "フロント", "プロンプト", "ベクトル",
+    "ボタン", "ボックス", "ボトル", "ポイント", "ポリシー", "ポンプ", "マスク",
+    "マップ", "マニュアル", "メディア", "メッセージ", "メンテ", "ユニット", "ランク",
+    "ランチ", "リスト", "リズム", "リセット", "リトライ", "レベル", "レンズ", "ロジック",
+    "デバッグ", "コミット", "ブランチ", "マージ", "コンテナ", "クライアント", "データベース",
+    "ランタイム", "バイナリ", "デフォルト", "オプション", "ステータス", "ベンチマーク",
+    "トークン", "レイテンシ", "アップデート", "ホットフィックス", "フィードバック",
+}
+_NUMERIC_COUNTER_SUFFIXES = {
+    "時", "時間", "分", "分間", "秒", "秒間", "日", "日間", "月", "ヶ月", "か月", "ヵ月",
+    "年", "年間", "年度", "週", "週間", "世紀", "四半期",
+    "回", "回目", "件", "個", "人", "名", "位", "番目", "階", "丁目", "号",
+    "円", "万円", "億円", "ドル", "ユーロ", "%", "％", "倍", "割",
+    "本", "枚", "台", "冊", "社", "校", "県", "歳", "才", "話", "章", "節", "条", "項",
+    "行", "列", "軒", "棟", "匹", "頭", "羽", "袋", "箱", "種類", "通り", "段階", "点", "問", "例",
+    "cm", "mm", "km", "m", "kg", "g", "mg", "ml", "L", "GB", "MB", "KB", "TB", "ms", "px", "Hz",
+}
+_FOLLOWING_AUXILIARY_PREFIXES = (
+    "ている", "ていた", "てい", "てお", "てみ", "てく", "てあ", "てし", "て",
+    "でいる", "でいた", "でい", "ない", "なか", "ます", "まし", "ませ",
+    "られる", "させる", "された", "される", "たい", "たく", "たが",
+)
 _NUMERIC_SURFACE_CHARS = set("0123456789０１２３４５６７８９〇零一二三四五六七八九十百千万")
 
 
@@ -114,24 +179,307 @@ def numeric_surface_family(candidate_text: str) -> str:
     return "".join(char for char in normalized if char not in _NUMERIC_SURFACE_CHARS)
 
 
+def hiragana_to_katakana(text: str) -> str:
+    """Convert hiragana characters in ``text`` to full-width katakana."""
+    chars: list[str] = []
+    for char in str(text):
+        code = ord(char)
+        if 0x3041 <= code <= 0x3096:
+            chars.append(chr(code + 0x60))
+        else:
+            chars.append(char)
+    return "".join(chars)
+
+
+def is_full_katakana(text: str) -> bool:
+    """Return True if the normalized surface consists solely of katakana."""
+    normalized = unicodedata.normalize("NFKC", str(text)).strip()
+    return bool(normalized) and bool(_KATAKANA_RE.fullmatch(normalized))
+
+
+def is_katakana_passthrough(candidate_text: str, reading: str = "") -> bool:
+    """Return True when ``candidate_text`` is a raw katakana transliteration."""
+    normalized = unicodedata.normalize("NFKC", str(candidate_text)).strip()
+    if not normalized or not _KATAKANA_RE.fullmatch(normalized):
+        return False
+    if not reading:
+        return True
+    normalized_reading = unicodedata.normalize("NFKC", str(reading)).strip()
+    return normalized == hiragana_to_katakana(normalized_reading)
+
+
+def _has_non_kana_core(text: str) -> bool:
+    normalized = unicodedata.normalize("NFKC", str(text)).strip()
+    if not normalized:
+        return False
+    return bool(
+        _CJK_RE.search(normalized)
+        or _ASCII_ABBREVIATION_RE.fullmatch(normalized)
+        or any(ch.isdigit() for ch in normalized)
+    )
+
+
+def extract_diff_span(candidate_text: str, baseline_text: str) -> tuple[str, str]:
+    """Return the differing inner spans ``(cand_diff, base_diff)`` after stripping
+    identical prefix and suffix characters (e.g. 精度カイゼン vs 精度改善 -> カイゼン, 改善).
+    """
+    cand = unicodedata.normalize("NFKC", str(candidate_text))
+    base = unicodedata.normalize("NFKC", str(baseline_text))
+    if cand == base:
+        return "", ""
+    limit = min(len(cand), len(base))
+    prefix = 0
+    while prefix < limit and cand[prefix] == base[prefix]:
+        prefix += 1
+    suffix = 0
+    rem = limit - prefix
+    while suffix < rem and cand[len(cand) - 1 - suffix] == base[len(base) - 1 - suffix]:
+        suffix += 1
+    cand_diff = cand[prefix : len(cand) - suffix]
+    base_diff = base[prefix : len(base) - suffix]
+    return cand_diff, base_diff
+
+
+def is_likely_loanword_katakana(text: str) -> bool:
+    """Return True if katakana ``text`` has strong loanword characteristics."""
+    normalized = unicodedata.normalize("NFKC", str(text)).strip()
+    if not normalized or not _KATAKANA_RE.fullmatch(normalized):
+        return False
+    if _FOREIGN_KATAKANA_RE.search(normalized):
+        return True
+    if normalized in _COMMON_SHORT_LOANWORDS:
+        return True
+    return False
+
+
+def _looks_like_inflected_japanese_katakana(
+    katakana_text: str, mozc_top_text: str
+) -> bool:
+    """Detect mechanical katakana transliteration of an inflected Japanese phrase
+    such as ``アメダ`` (for ``雨だ``) or ``カクニンシタ`` (for ``確認した``)."""
+    normalized = unicodedata.normalize("NFKC", str(katakana_text)).strip()
+    if not normalized or not _KATAKANA_RE.fullmatch(normalized):
+        return False
+    if is_likely_loanword_katakana(normalized):
+        return False
+    # If Mozc rank 1 is kanji+hiragana (e.g. 雨だ, 確認した, 検討する, 花が),
+    # converting the whole phrase into katakana is almost always a transliteration bug.
+    base = unicodedata.normalize("NFKC", str(mozc_top_text)).strip()
+    if _CJK_RE.search(base) and any("ぁ" <= ch <= "ゖ" for ch in base):
+        return True
+    if len(normalized) >= 3 and any(
+        normalized.endswith(suffix) for suffix in _KATAKANA_INFLECTION_SUFFIXES
+    ):
+        return True
+    return False
+
+
+def katakana_passthrough_penalty(
+    candidate_text: str, reading: str, alternatives: list[str]
+) -> float:
+    """Penalize raw katakana transliteration while preserving real loanwords.
+
+    Three cases are distinguished:
+    1. Legitimate loanwords already at Mozc rank 1, or katakana containing
+       foreign phonetics / long vowels (e.g. ``ベース``, ``サーバー``, ``クラウド``):
+       zero penalty so loanword conversion stays sharp.
+    2. Inflected Japanese phrases turned into katakana (``雨だ`` -> ``アメダ``,
+       ``確認した`` -> ``カクニンシタ``) or kanji->katakana degradation inside a
+       compound (``精度改善`` -> ``精度カイゼン``): strong penalty.
+    3. Ordinary kanji noun at Mozc rank 1 vs non-loanword katakana noun
+       (``確認`` -> ``カクニン`` vs ``馬具`` -> ``バグ``): moderate penalty so
+       accidental transliteration loses while genuine loanwords with strong
+       contextual signal can still win.
+    """
+    if not candidate_text or not alternatives:
+        return 0.0
+    mozc_top = str(alternatives[0])
+    if mozc_top == candidate_text:
+        return 0.0
+    if is_full_katakana(mozc_top):
+        return 0.0
+    if _KATAKANA_RE.match(unicodedata.normalize("NFKC", mozc_top)[:1] or ""):
+        return 0.0
+
+    # Compare the differing span so compounds like 精度改善 vs 精度カイゼン are caught.
+    cand_diff, base_diff = extract_diff_span(candidate_text, mozc_top)
+    target_span = cand_diff if cand_diff else str(candidate_text)
+    base_span = base_diff if base_diff else mozc_top
+
+    if not is_full_katakana(target_span):
+        return 0.0
+
+    # Protect hiragana functional words at Mozc rank 1 (e.g. して -> シテ, から -> カラ).
+    if _HIRAGANA_RE.fullmatch(unicodedata.normalize("NFKC", mozc_top).strip()):
+        if mozc_top in _NATURAL_KANA_WORDS or len(mozc_top) <= 2:
+            return KATAKANA_PASSTHROUGH_PENALTY
+        # For 3+ char hiragana at Mozc rank 1 (e.g. てすと -> テスト, ぱそこん -> パソコン),
+        # allow katakana loanwords freely.
+        return 0.0
+
+    if not _has_non_kana_core(base_span):
+        return 0.0
+
+    # Real loanwords (長音/外来音/頻出外来語) get zero penalty so they can
+    # rescue bad kanji defaults like 米酢->ベース, 雷部->ライブ, 馬具->バグ.
+    if _FOREIGN_KATAKANA_RE.search(unicodedata.normalize("NFKC", target_span)):
+        return 0.0
+    if unicodedata.normalize("NFKC", target_span) in _COMMON_SHORT_LOANWORDS:
+        return 0.0
+
+    # Inflected Japanese turned into katakana (雨だ->アメダ, 確認した->カクニンシタ)
+    # or compound kanji->katakana degradation (精度改善->精度カイゼン).
+    if _looks_like_inflected_japanese_katakana(target_span, base_span):
+        return KATAKANA_PASSTHROUGH_PENALTY
+    if cand_diff and cand_diff != str(candidate_text):
+        return KATAKANA_PASSTHROUGH_PENALTY * 0.85
+
+    # General kanji noun vs non-loanword katakana noun (e.g. 確認->カクニン, 改善->カイゼン).
+    return 0.65
+
+
+def should_block_katakana_demotion(
+    winner_text: str, mozc_top_text: str, reading: str, alternatives: list[str]
+) -> bool:
+    """Hard safety guard for clearly erroneous katakana transliteration.
+
+    Blocks inflected-Japanese katakana (アメダ, カクニンシタ), compound
+    katakana degradation (精度カイゼン), and functional-word katakana (シテ, カラ),
+    while NOT hard-blocking genuine loanwords (ベース, ライブ, バグ).
+    """
+    if not winner_text or not mozc_top_text or winner_text == mozc_top_text:
+        return False
+    if is_full_katakana(mozc_top_text):
+        return False
+    cand_diff, base_diff = extract_diff_span(winner_text, mozc_top_text)
+    target_span = cand_diff if cand_diff else str(winner_text)
+    base_span = base_diff if base_diff else str(mozc_top_text)
+    if not is_full_katakana(target_span):
+        return False
+    if is_likely_loanword_katakana(target_span):
+        return False
+    if _HIRAGANA_RE.fullmatch(unicodedata.normalize("NFKC", mozc_top_text).strip()):
+        return mozc_top_text in _NATURAL_KANA_WORDS or len(mozc_top_text) <= 2
+    if not _has_non_kana_core(base_span):
+        return False
+    if _looks_like_inflected_japanese_katakana(target_span, base_span):
+        return True
+    if cand_diff and cand_diff != str(winner_text):
+        return True
+    return False
+
+
+def should_protect_hiragana_mozc_top(
+    winner_text: str,
+    mozc_top_text: str,
+    reading: str,
+    following_text: str = "",
+) -> bool:
+    """Protect natural hiragana functional words and verb stems from kanji corruption.
+
+    Examples prevented:
+    - ``し`` (before ``ているの``) -> ``知``
+    - ``何し`` (before ``ているの``) -> ``何知`` / ``なに知``
+    - ``こと`` -> ``事``, ``いる`` -> ``居る``, ``ので`` -> ``野出``, ``して`` -> ``シテ``
+    """
+    if not winner_text or not mozc_top_text or winner_text == mozc_top_text:
+        return False
+    base = unicodedata.normalize("NFKC", str(mozc_top_text)).strip()
+    win = unicodedata.normalize("NFKC", str(winner_text)).strip()
+    follow = unicodedata.normalize("NFKC", str(following_text)).strip()
+
+    # Case 1: Mozc rank 1 is a natural hiragana word / short functional word.
+    if _HIRAGANA_RE.fullmatch(base):
+        if base in _NATURAL_KANA_WORDS:
+            return True
+        # 1-2 char hiragana at Mozc rank 1 (e.g. し, の, で, へ, に, が, を, も, や)
+        # should never be replaced by a kanji homophone unless user-taught.
+        if len(base) <= 2 and not is_likely_loanword_katakana(win):
+            return True
+
+    # Case 2: Following text starts with an auxiliary/conjunctive (e.g. ているの, ない, ます),
+    # and Mozc rank 1 ends with a hiragana inflectional stem (e.g. 何し, 確認し) while the
+    # challenger replaces that trailing hiragana with kanji (何知, なに知).
+    if follow and any(follow.startswith(pfx) for pfx in _FOLLOWING_AUXILIARY_PREFIXES):
+        if base and ("ぁ" <= base[-1] <= "ゖ") and win and _CJK_RE.match(win[-1]):
+            return True
+
+    # Case 3: Compound kanji->hiragana degradation (e.g. 精度改善 -> 精度かいぜん).
+    cand_diff, base_diff = extract_diff_span(win, base)
+    if (
+        cand_diff
+        and base_diff
+        and _has_non_kana_core(base_diff)
+        and _HIRAGANA_RE.fullmatch(cand_diff)
+        and cand_diff not in _NATURAL_KANA_WORDS
+    ):
+        return True
+
+    return False
+
+
 def reading_identity_penalty(
     candidate_text: str, reading: str, alternatives: list[str]
 ) -> float:
     """Penalize an unregistered kana echo when a converted form exists.
 
-    The penalty is deliberately conditional.  Plain kana is correct for many
-    ordinary words (e.g. ``よろしく``), so it is only applied when the exact
-    reading is used as a surface, it is not in the natural-kana allowlist, and
-    at least one alternative is non-kana.
+    Critical rule: NEVER penalize Mozc rank 1 when it is a natural hiragana
+    functional word or short particle/verb stem (``し``, ``して``, ``いる``,
+    ``こと``, ``ので``, etc.) — doing so destroys ordinary Japanese prose.
+    Also penalize partial hiragana degradation inside a compound
+    (``精度改善`` -> ``精度かいぜん``).
     """
+    if not candidate_text or not alternatives:
+        return 0.0
+    mozc_top = str(alternatives[0])
+
+    # Partial hiragana degradation inside a compound (e.g. 精度改善 -> 精度かいぜん).
+    if candidate_text != mozc_top and _has_non_kana_core(mozc_top):
+        cand_diff, base_diff = extract_diff_span(candidate_text, mozc_top)
+        if (
+            cand_diff
+            and base_diff
+            and _has_non_kana_core(base_diff)
+            and _HIRAGANA_RE.fullmatch(cand_diff)
+            and cand_diff not in _NATURAL_KANA_WORDS
+        ):
+            return READING_IDENTITY_PENALTY
+
     if not reading or candidate_text != reading:
         return 0.0
     if candidate_text in _NATURAL_KANA_WORDS:
         return 0.0
+    # Never penalize a short (1-2 char) hiragana Mozc rank-1 candidate.
+    if candidate_text == mozc_top and len(candidate_text) <= 2:
+        return 0.0
     if candidate_surface_type(candidate_text, reading) != "reading_passthrough":
         return 0.0
-    if not any(candidate_surface_type(item) in {"kanji", "numeric", "latin_abbreviation"}
-               for item in alternatives if item != candidate_text):
+    # If Mozc rank 1 itself is this hiragana word, only penalize it when a clear
+    # loanword katakana form exists (e.g. ぱそこん -> パソコン, てすと -> テスト),
+    # or when Mozc rank 1 is NOT this candidate.
+    if candidate_text == mozc_top:
+        has_loanword_alt = any(
+            is_likely_loanword_katakana(item)
+            for item in alternatives[1:]
+        )
+        if has_loanword_alt:
+            return READING_IDENTITY_PENALTY * 0.6
+        # Keep backward compatibility for explicit long readings with kanji alternatives
+        # (e.g. test_reading_echo: はなが vs 鼻が).
+        if len(candidate_text) >= 3 and any(
+            candidate_surface_type(item) in {"kanji", "numeric", "latin_abbreviation"}
+            for item in alternatives[1:]
+        ):
+            return READING_IDENTITY_PENALTY
+        return 0.0
+
+    has_better_surface = any(
+        candidate_surface_type(item) in {"kanji", "numeric", "latin_abbreviation"}
+        or (is_full_katakana(item) and len(reading) >= 3)
+        for item in alternatives
+        if item != candidate_text
+    )
+    if not has_better_surface:
         return 0.0
     return READING_IDENTITY_PENALTY
 
@@ -147,11 +495,18 @@ def contextual_candidate_bonus(
     """
     context = f"{prefix}{candidate_text}{suffix}"
     base_candidates = (candidate_text,)
-    for ending in ("を", "が", "は", "に", "で", "と", "した", "された", "する", "して", "だった"):
+    for ending in ("を", "が", "は", "に", "で", "と", "した", "された", "する", "して", "だった", "ている", "ていた", "て"):
         if candidate_text.endswith(ending) and len(candidate_text) > len(ending):
             base_candidates += (candidate_text[: -len(ending)],)
-    if candidate_text.endswith("た") and len(candidate_text) > 1:
+    # Normalize common Japanese verb inflections (測った/測って -> 測る, 収めた/収めて -> 収める, 冒して -> 冒す)
+    if candidate_text.endswith(("った", "って")) and len(candidate_text) > 2:
+        base_candidates += (candidate_text[:-2] + "る",)
+    elif candidate_text.endswith(("した", "して")) and len(candidate_text) > 2:
+        base_candidates += (candidate_text[:-2] + "す",)
+    elif candidate_text.endswith(("た", "て")) and len(candidate_text) > 1:
         base_candidates += (candidate_text[:-1] + "る",)
+    elif candidate_text.endswith("ている") and len(candidate_text) > 3:
+        base_candidates += (candidate_text[:-3] + "る",)
     rules = (
         (("甘い", ""), "飴", 1.60),
         (("袋から", "子供"), "飴", 1.80),
@@ -172,12 +527,22 @@ def contextual_candidate_bonus(
         (("会社", ""), "清算", 1.25),
         (("事業撤退", ""), "清算", 1.75),
         (("ストップウォッチ", ""), "計る", 1.75),
+        (("タイム", ""), "計る", 1.50),
         (("距離", ""), "測る", 1.65),
         (("レーザー", ""), "測る", 1.65),
         (("時間", ""), "計る", 1.65),
         (("体重", ""), "量る", 1.75),
         (("重さ", ""), "量る", 1.65),
         (("分量", ""), "量る", 1.65),
+        (("勝利", "成功"), "収める", 1.45),
+        (("大学", "経済学"), "修める", 1.45),
+        (("税金", "住民税"), "納める", 1.45),
+        (("危険", "命"), "冒す", 1.50),
+        (("領海", "領土"), "侵す", 1.50),
+        (("罪", "法"), "犯す", 1.40),
+        (("部屋", "席"), "空ける", 1.35),
+        (("ネクタイ", "ベルト"), "締める", 1.45),
+        (("過半数", "シェア"), "占める", 1.45),
         (("刑務所", ""), "更生", 2.20),
         (("指導員", ""), "更生", 1.80),
         (("手順", ""), "試行", 1.55),
@@ -198,6 +563,7 @@ def contextual_candidate_bonus(
         (("社員が午前中に", ""), "健診", 2.50),
         (("全候補者", ""), "公正", 2.50),
         (("", "評価した"), "公正", 2.50),
+        (("ご発展", "お祈り"), "貴社", 1.80),
         (("調整して", ""), "納期", 2.50),
         (("契約の効力", ""), "発効", 2.50),
         (("新制度", ""), "発効", 5.00),
@@ -227,25 +593,142 @@ def contextual_candidate_bonus(
     return 0.0
 
 
-def orthographic_style_bonus(candidate_text: str, alternatives: list[str]) -> float:
-    """Prefer Arabic numerals over an equivalent kanji-number surface.
+def _to_kanji_numeral(digits: str) -> list[str]:
+    """Return common kanji-numeral spellings for small Arabic integers."""
+    if not digits.isdigit():
+        return []
+    value = int(digits)
+    table = {
+        0: ["〇", "零"],
+        1: ["一"],
+        2: ["二"],
+        3: ["三"],
+        4: ["四"],
+        5: ["五"],
+        6: ["六"],
+        7: ["七"],
+        8: ["八"],
+        9: ["九"],
+        10: ["十"],
+    }
+    if value in table:
+        return table[value]
+    if 11 <= value <= 19:
+        ones = table[value - 10][0]
+        return [f"十{ones}"]
+    if 20 <= value <= 99:
+        tens = table[value // 10][0]
+        ones = table[value % 10][0] if value % 10 else ""
+        return [f"{tens}十{ones}"]
+    return []
 
-    This is a general horizontal-writing style preference, not a word-specific
-    semantic rule.  It only fires when Mozc supplied both equivalent spellings,
-    such as ``1位`` and ``一位``.
+
+def _is_valid_counter_suffix(suffix: str) -> bool:
+    """Return True only when ``suffix`` is a real Japanese counter/unit."""
+    if not suffix:
+        return False
+    if suffix in _NUMERIC_COUNTER_SUFFIXES:
+        return True
+    return False
+
+
+def orthographic_style_bonus(candidate_text: str, alternatives: list[str]) -> float:
+    """Prefer Arabic numerals ONLY for genuine counter/unit expressions
+    (e.g. ``1位``, ``3時``, ``15日``, ``第5位``) and NEVER for fixed idioms
+    (``一般``, ``一番``, ``一生懸命``, ``四面楚歌``, ``五里霧中``).
     """
+    text = str(candidate_text)
+    prefix = ""
+    if text.startswith("第") and len(text) > 1:
+        prefix = "第"
+        body = text[1:]
+    else:
+        body = text
+
     digit_count = 0
-    while digit_count < len(candidate_text) and candidate_text[digit_count].isdigit():
+    while digit_count < len(body) and body[digit_count].isdigit():
         digit_count += 1
-    if digit_count == 0 or digit_count == len(candidate_text):
+    if digit_count == 0 or digit_count == len(body):
         return 0.0
-    digits = candidate_text[:digit_count]
-    suffix = candidate_text[digit_count:]
-    if any(
-        arabic == digits and f"{kanji}{suffix}" in alternatives
-        for kanji, arabic in _KANJI_NUMBER_PREFIXES.items()
-    ):
+    digits = body[:digit_count]
+    suffix = body[digit_count:]
+    if not _is_valid_counter_suffix(suffix):
+        return 0.0
+    kanji_forms = _to_kanji_numeral(digits)
+    if any(f"{prefix}{kanji}{suffix}" in alternatives for kanji in kanji_forms):
         return ARABIC_NUMERAL_STYLE_BONUS
+    return 0.0
+
+
+def loanword_context_adjustment(
+    candidate_text: str,
+    reading: str,
+    prefix: str,
+    suffix: str,
+    alternatives: list[str],
+) -> float:
+    """Boost genuine katakana loanwords in loanword/ASCII contexts and penalize
+    broken mixed-script pseudo-kanji (e.g. ``触れーむ``, ``巣コア``) when a
+    clean katakana loanword exists for the exact reading.
+    """
+    if not candidate_text or not reading or not alternatives:
+        return 0.0
+    reading_kata = hiragana_to_katakana(unicodedata.normalize("NFKC", str(reading)).strip())
+    has_clean_loanword = any(
+        unicodedata.normalize("NFKC", str(alt)).strip() == reading_kata
+        and is_likely_loanword_katakana(alt)
+        for alt in alternatives
+    )
+    if not has_clean_loanword:
+        return 0.0
+
+    norm = unicodedata.normalize("NFKC", str(candidate_text)).strip()
+    # 1. Penalize broken mixed-script artifacts (e.g. kanji+ー like 触れーむ,
+    #    or 1-kanji + katakana like 巣コア) when the exact reading is a loanword.
+    if norm != reading_kata:
+        if "ー" in norm and not is_full_katakana(norm):
+            return -0.80
+        if (
+            len(norm) >= 2
+            and _CJK_RE.search(norm)
+            and any("ァ" <= ch <= "ヶ" for ch in norm)
+            and len(reading) <= 5
+        ):
+            return -0.95
+        return 0.0
+
+    # 2. Small coherence bonus when a clean loanword appears alongside ASCII or
+    #    katakana words in the immediate surrounding sentence.
+    around = f"{prefix} {suffix}"
+    has_ascii_or_kata_neighbor = bool(
+        re.search(r"[A-Za-z]{2,}|[ァ-ヶー]{2,}", around)
+    )
+    if has_ascii_or_kata_neighbor:
+        return 0.25
+    return 0.12
+
+
+def idiom_numeral_corruption_penalty(
+    candidate_text: str, alternatives: list[str]
+) -> float:
+    """Penalize corrupting a fixed kanji idiom into Arabic digits
+    (e.g. ``一般`` -> ``1般``, ``一生懸命`` -> ``1生懸命``, ``四面楚歌`` -> ``4面楚歌``)."""
+    if not candidate_text or not alternatives:
+        return 0.0
+    mozc_top = str(alternatives[0])
+    if candidate_text == mozc_top:
+        return 0.0
+    if not any(ch.isdigit() for ch in candidate_text):
+        return 0.0
+    if not any(ch in _KANJI_NUMBER_PREFIXES for ch in mozc_top):
+        return 0.0
+    # If this Arabic numeral form is NOT a valid counter expression (style_bonus == 0)
+    # and shares the same non-numeric family as a kanji-number Mozc rank-1 idiom,
+    # strongly penalize it.
+    if orthographic_style_bonus(candidate_text, alternatives) > 0.0:
+        return 0.0
+    if numeric_surface_family(candidate_text) == numeric_surface_family(mozc_top):
+        return 1.50
     return 0.0
 
 
@@ -400,3 +883,161 @@ def preserve_mozc_top_if_uncertain(
     ):
         return scored
     return [mozc_top] + [item for item in scored if item is not mozc_top]
+
+
+_FULLWIDTH_ALNUM_RE = re.compile(r"[Ａ-Ｚａ-ｚ０-９]")
+_HALFWIDTH_ASCII_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@#+\-]*$")
+_HALFWIDTH_PURE_ALPHA_RE = re.compile(r"^[A-Za-z]{2,32}$")
+_CODE_OR_URL_ASCII_RE = re.compile(
+    r"^(?:https?://\S+|www\.\S+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|"
+    r"[A-Za-z0-9_-]+:[0-9]{2,5}(?:/\S*)?|"
+    r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9]{1,6})+|"
+    r"[A-Za-z]+_[A-Za-z0-9_]+|"
+    r"[a-z]+[A-Z][A-Za-z0-9]*|"
+    r"[A-Z][a-z]+[A-Z][A-Za-z0-9]*|"
+    r"v\d+(?:\.\d+)+)$"
+)
+
+# Unambiguous everyday/IT English words & acronyms that should stay half-width
+# ASCII in modeless seamless mode even when typed in lowercase without Shift.
+_SEAMLESS_ENGLISH_UNAMBIGUOUS = {
+    "api", "gpu", "cpu", "npm", "ssh", "sql", "llm", "csv", "tsv", "msi",
+    "exe", "url", "pdf", "png", "jpg", "svg", "gif", "mp4", "zip", "tar",
+    "html", "css", "json", "yaml", "toml", "xml", "http", "https", "git",
+    "cli", "sdk", "ide", "ram", "ssd", "hdd", "usb", "wifi", "lan", "vpn",
+    "dns", "tcp", "udp", "ipc", "ime", "os", "pc", "ip", "id", "pr", "ux",
+    "github", "gitlab", "docker", "python", "bazel", "onnx", "pytorch",
+    "react", "nextjs", "nodejs", "typescript", "javascript", "golang",
+    "rust", "linux", "ubuntu", "macos", "windows", "chrome", "firefox",
+    "vscode", "cursor", "slack", "notion", "figma", "excel", "outlook",
+    "gmail", "google", "apple", "iphone", "ipad", "android", "youtube",
+    "openai", "chatgpt", "gemini", "claude", "copilot", "localhost",
+    "build", "debug", "deploy", "commit", "branch", "merge", "script",
+    "config", "server", "client", "status", "readme", "pytest", "pip",
+    "cmake", "ninja", "cuda", "tensor", "model", "token", "prompt",
+    "cache", "async", "await", "const", "return", "import", "export",
+}
+
+# Short ASCII words that collide with valid Japanese words (e.g. ai=愛, ui=友愛,
+# make=負け, take=竹, app=アップ): resolve via technical/English context.
+_SEAMLESS_ENGLISH_CONTEXTUAL = {
+    "ai", "ui", "app", "dev", "run", "fix", "log", "test", "code", "data",
+    "make", "take", "open", "save", "push", "pull", "init", "echo", "curl",
+    "grep", "diff", "ping", "port", "host", "path", "file", "dir", "env",
+}
+
+_SEAMLESS_TECH_CONTEXT_MARKERS = (
+    "ローカル", "モデル", "開発", "画面", "設計", "コード", "ビルド", "コマンド",
+    "アプリ", "クラウド", "サーバー", "サーバ", "関数", "型", "エラー", "デプロイ",
+    "ブラウザ", "テスト", "環境", "設定", "実行", "起動", "生成", "推論", "学習",
+    "プロンプト", "チャット", "エンジニア", "プロジェクト", "リポジトリ", "パイプ",
+    "ソフト", "ツール", "システム", "ネットワーク", "データベース", "フロント",
+    "バックエンド", "デザイン", "UI", "UX", "AI", "API", "GPU", "CPU", "Git",
+    "PR", "IME", "OS", "PC", "Python", "Docker", "Windows", "Mac", "Linux",
+)
+
+
+def is_fullwidth_ascii_or_digits(text: str) -> bool:
+    """Return True if *text* contains full-width Latin letters or full-width digits."""
+    return bool(_FULLWIDTH_ALNUM_RE.search(str(text)))
+
+
+def is_halfwidth_ascii_token(text: str) -> bool:
+    """Return True if *text* is a pure half-width ASCII word/code/URL token."""
+    s = str(text).strip()
+    return bool(s) and bool(_HALFWIDTH_ASCII_TOKEN_RE.fullmatch(s))
+
+
+def modeless_width_adjustment(
+    candidate_text: str,
+    alternatives: list[str],
+    *,
+    modeless_halfwidth: bool = True,
+    digit_style: Optional[str] = None,
+    alpha_width: Optional[str] = None,
+) -> float:
+    """Eliminate accidental full-width alphanumeric candidates in modeless mode.
+
+    When both a full-width candidate (e.g. ``ＡＰＩ``, ``２０２６``, ``Ｐｙｔｈｏｎ``)
+    and its half-width NFKC equivalent (``API``, ``2026``, ``Python``) are present,
+    decisively favor the half-width form unless a custom instruction explicitly
+    requested full-width digits or letters.
+    """
+    if not modeless_halfwidth or not candidate_text or not alternatives:
+        return 0.0
+    text = str(candidate_text)
+    norm = unicodedata.normalize("NFKC", text)
+
+    # Respect explicit fullwidth overrides from custom_instruction
+    is_num = bool(re.fullmatch(r"[0-9０-９]+", text))
+    is_alpha = bool(re.fullmatch(r"[A-Za-zＡ-Ｚａ-ｚ][A-Za-z0-9Ａ-Ｚａ-ｚ０-９+#._-]*", text))
+    if is_num and digit_style in {"full", "kanji"}:
+        return 0.0
+    if is_alpha and alpha_width == "full":
+        return 0.0
+
+    # Check if an NFKC-equivalent half-width counterpart exists in alternatives
+    has_half_counterpart = any(
+        alt != text and unicodedata.normalize("NFKC", str(alt)) == norm and not is_fullwidth_ascii_or_digits(alt)
+        for alt in alternatives
+    )
+    has_full_counterpart = any(
+        alt != text and unicodedata.normalize("NFKC", str(alt)) == norm and is_fullwidth_ascii_or_digits(alt)
+        for alt in alternatives
+    )
+
+    if is_fullwidth_ascii_or_digits(text):
+        if has_half_counterpart:
+            return -2.2
+        return -0.6
+    if has_full_counterpart and is_halfwidth_ascii_token(text):
+        return 1.6
+    return 0.0
+
+
+def seamless_english_adjustment(
+    candidate_text: str,
+    reading: str,
+    prefix: str,
+    suffix: str,
+    alternatives: list[str],
+    *,
+    seamless_english: bool = True,
+) -> float:
+    """Promote half-width ASCII words/URLs/code seamlessly in Japanese mode.
+
+    - Unambiguous code/URL/file/email/version/IT identifiers win immediately.
+    - Contextual English words (``ai``, ``ui``, ``make``, ``test``) win when
+      surrounding text carries technical/English cues, while preserving
+      Japanese homographs (``愛``, ``負け``, ``花``) in ordinary prose.
+    """
+    if not seamless_english or not candidate_text:
+        return 0.0
+    text = str(candidate_text).strip()
+    if not is_halfwidth_ascii_token(text):
+        return 0.0
+
+    # 1. URLs, emails, host:port, filenames, snake_case, camelCase, semver
+    if _CODE_OR_URL_ASCII_RE.fullmatch(text):
+        return 2.6
+
+    lower = text.lower()
+    # 2. Unambiguous tech / everyday ASCII words & acronyms
+    if lower in _SEAMLESS_ENGLISH_UNAMBIGUOUS:
+        # Prefer standard casing (UPPER for short acronyms like API/GPU, Title/exact otherwise)
+        return 1.9
+
+    # 3. Context-sensitive short English tokens (e.g. AI vs 愛, UI vs 友愛)
+    if lower in _SEAMLESS_ENGLISH_CONTEXTUAL:
+        ctx = f"{prefix} {suffix}"
+        if any(marker in ctx for marker in _SEAMLESS_TECH_CONTEXT_MARKERS):
+            return 1.65
+        return 0.0
+
+    # 4. Shift-capitalized English proper nouns (e.g. GitHub, Python, iPhone, React)
+    #    typed directly without toggling IME
+    if len(text) >= 2 and any("A" <= ch <= "Z" for ch in text) and _HALFWIDTH_PURE_ALPHA_RE.fullmatch(text):
+        # If reading itself contained uppercase or ASCII (Shift-started input)
+        if any("A" <= ch <= "Z" for ch in str(reading)):
+            return 2.4
+    return 0.0
