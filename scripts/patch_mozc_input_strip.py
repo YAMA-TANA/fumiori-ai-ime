@@ -75,23 +75,22 @@ void FillInputStrip(const composer::Composer& composer,
 CARET = r"""
 bool FillInputStripCaret(ITfContext* context, TfEditCookie cookie,
                          ApplicationInfo* app_info) {
-  if (!app_info->has_target_window_handle() || app_info->target_window_handle() == 0) {
-    return false;
-  }
   auto caret = GetSelectionRange(context, cookie);
   wil::com_ptr_nothrow<ITfContextView> view;
   if (!caret || FAILED(context->GetActiveView(&view)) || !view ||
       FAILED(caret->Collapse(cookie, TF_ANCHOR_END))) return false;
   RECT rect = {};
-  bool clipped = false;
-  if (FAILED(TipRangeUtil::GetTextExt(view.get(), cookie, caret.get(), &rect, &clipped)) ||
-      clipped) return false;
-  if (rect.bottom <= rect.top) {
+  const auto read_extent = [&] {
+    bool clipped = false;
+    return SUCCEEDED(TipRangeUtil::GetTextExt(view.get(), cookie, caret.get(),
+                                             &rect, &clipped)) &&
+           !clipped && rect.bottom > rect.top;
+  };
+  if (!read_extent()) {
     // Some text stores only return a rectangle for a nonempty range.
     LONG shifted = 0;
     if (FAILED(caret->ShiftStart(cookie, -1, &shifted, nullptr)) || shifted != -1 ||
-        FAILED(TipRangeUtil::GetTextExt(view.get(), cookie, caret.get(), &rect, &clipped)) ||
-        clipped || rect.bottom <= rect.top) return false;
+        !read_extent()) return false;
     rect.left = rect.right;
   }
   auto* anchor = app_info->mutable_input_strip_caret();
@@ -105,43 +104,46 @@ bool FillInputStripCaret(ITfContext* context, TfEditCookie cookie,
 """
 
 RENDER_STRIP = r"""
-  RECT strip_rect{};
-  const auto& preedit = output.preedit();
-  if (preedit.has_input_strip() && app_info.has_input_strip_caret() &&
-      !is_convert_or_predict) {
+  const auto update_strip = [&](const RECT* candidate = nullptr) {
+    const auto& preedit = output.preedit();
+    if (!preedit.has_input_strip() || is_convert_or_predict) {
+      input_strip_.Hide();
+      return;
+    }
     const auto& anchor = app_info.input_strip_caret();
-    const HWND target = ::mozc::WinUtil::DecodeWindowHandle(app_info.target_window_handle());
-    const RECT logical{anchor.left(), anchor.top(), anchor.right(), anchor.bottom()};
+    const auto& composition = app_info.composition_target();
+    const auto& point = composition.top_left();
+    RECT logical{};
+    if (app_info.has_input_strip_caret() && anchor.bottom() > anchor.top()) {
+      logical = {anchor.left(), anchor.top(), anchor.right(), anchor.bottom()};
+    } else if (point.has_x() && point.has_y() && composition.line_height() > 0) {
+      const LONG height = static_cast<LONG>(composition.line_height());
+      const LONG left = composition.vertical_writing() ? point.x() - height
+                                                       : point.x();
+      logical = {left, point.y(), point.x(), point.y() + height};
+    } else {
+      input_strip_.Hide();
+      return;
+    }
+    const HWND target =
+        ::mozc::WinUtil::DecodeWindowHandle(app_info.target_window_handle());
     RECT physical{};
     layout_manager_->GetRectInPhysicalCoords(target, logical, &physical);
     CRect work_area;
     if (GetWorkingAreaFromPoint(CPoint(physical.left, physical.top), &work_area)) {
       const int dpi = GetDpiForPoint(physical.left, physical.top);
-      strip_rect = input_strip_.Update(preedit.input_strip(), physical, work_area, dpi);
+      input_strip_.Update(preedit.input_strip(), physical, work_area, dpi, candidate);
     } else {
       input_strip_.Hide();
     }
-  } else {
-    input_strip_.Hide();
-  }
+  };
 
 """
 
-AVOID_STRIP = r"""
+SHOW_STRIP_WITH_CANDIDATES = r"""
   const RECT candidate_rect{main_window_rect.Left(), main_window_rect.Top(),
                             main_window_rect.Right(), main_window_rect.Bottom()};
-  RECT overlap{};
-  if (IntersectRect(&overlap, &strip_rect, &candidate_rect)) {
-    const int new_top = strip_rect.bottom + MulDiv(4, target_dpi, 96);
-    if (new_top + main_window_rect.Height() <= working_area.Bottom()) {
-      main_window_rect.origin.y = new_top;
-    } else if (strip_rect.top - main_window_rect.Height() >= working_area.Top()) {
-      main_window_rect.origin.y = strip_rect.top - main_window_rect.Height();
-    } else {
-      input_strip_.Hide();
-    }
-  }
-
+  update_strip(&candidate_rect);
 """
 
 SESSION_TESTS = r"""
@@ -287,7 +289,10 @@ def patch_checkout(checkout):
         ("                   command->output().has_preedit(), app_info, no_layout);",
          "                   command->output().has_preedit(), app_info, no_layout);\n"
          "  if (command->output().preedit().has_input_strip()) {\n"
-         "    if (FillInputStripCaret(context, read_cookie, app_info)) {\n"
+         "    const auto& composition = app_info->composition_target();\n"
+         "    if (FillInputStripCaret(context, read_cookie, app_info) ||\n"
+         "        (composition.top_left().has_x() && composition.top_left().has_y() &&\n"
+         "         composition.line_height() > 0)) {\n"
          "      command->set_visible(true);\n"
          "      if (no_layout) *no_layout = false;\n"
          "    } else {\n"
@@ -315,9 +320,17 @@ def patch_checkout(checkout):
         ("  if (!command.visible()) {\n",
          "  if (!command.visible()) {\n    input_strip_.Hide();\n"),
         ("  if (!output.has_candidate_window()) {\n", RENDER_STRIP +
-         "  if (!output.has_candidate_window()) {\n"),
-        ("  const DWORD set_windows_pos_flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;",
-         AVOID_STRIP + "  const DWORD set_windows_pos_flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;"),
+         "  if (!output.has_candidate_window()) {\n    update_strip();\n"),
+        *[(branch, branch + "    update_strip();\n") for branch in (
+            "  if (is_suggest && !show_suggest) {\n",
+            "  if (is_convert_or_predict && !show_candidate) {\n",
+            "  if (candidate_window.candidate_size() == 0) {\n",
+            "  if (!candidate_layout.initialized()) {\n    cascading_window_->ShowWindow(SW_HIDE);\n",
+        )],
+        ("    cascading_window_->ShowWindow(SW_HIDE);\n  }\n}\n\n"
+         "bool WindowManager::IsAvailable() const {",
+         "    cascading_window_->ShowWindow(SW_HIDE);\n  }\n" +
+         SHOW_STRIP_WITH_CANDIDATES + "}\n\nbool WindowManager::IsAvailable() const {"),
     ])
 
 

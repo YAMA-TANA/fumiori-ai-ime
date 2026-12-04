@@ -1,6 +1,7 @@
 #include "renderer/win32/input_strip_window.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -18,6 +19,40 @@ constexpr int kLabelEnd = 43;
 constexpr int kCell = 19;
 constexpr int kHeight = 56;
 constexpr int kMaxCells = 23;
+
+RECT PositionStrip(const RECT& caret, const RECT& work, int width, int height,
+                   int gap, const RECT* candidate) {
+  const LONG x = std::clamp<LONG>(caret.left, work.left, work.right - width);
+  const LONG below = caret.bottom + gap;
+  const LONG above = caret.top - height - gap;
+  const LONG preferred_y = std::clamp(below + height <= work.bottom ? below : above,
+                                      work.top, work.bottom - height);
+  const RECT preferred{x, preferred_y, x + width, preferred_y + height};
+  RECT overlap{};
+  if (candidate == nullptr || !IntersectRect(&overlap, candidate, &preferred)) {
+    return preferred;
+  }
+
+  // Keep the candidate list in its normal position. Try keeping the strip
+  // below the caret, then use the opposite side of the composition.
+  const std::array<POINT, 6> positions{{
+      {x, candidate->bottom + gap},
+      {candidate->right + gap, preferred_y},
+      {candidate->left - width - gap, preferred_y},
+      {x, above},
+      {x, below},
+      {x, candidate->top - height - gap},
+  }};
+  for (const auto& p : positions) {
+    const RECT place{p.x, p.y, p.x + width, p.y + height};
+    if (place.left < work.left || place.right > work.right ||
+        place.top < work.top || place.bottom > work.bottom) continue;
+    if (!IntersectRect(&overlap, candidate, &place)) return place;
+  }
+  // On a very small display there may be no free position. The strip is
+  // shown above the candidate window and remains click-through.
+  return preferred;
+}
 
 void Fill(HDC dc, const RECT& rect, COLORREF color) {
   wil::unique_hbrush brush(CreateSolidBrush(color));
@@ -55,7 +90,8 @@ bool InputStripWindow::Create() {
 }
 
 RECT InputStripWindow::Update(const commands::Preedit::InputStrip& strip,
-                              const RECT& caret, const RECT& work_area, int dpi) {
+                              const RECT& caret, const RECT& work_area, int dpi,
+                              const RECT* candidate) {
   const size_t length = Util::CharsLen(strip.reading()) + Util::CharsLen(strip.pending_romaji());
   if (length == 0 || length > 256 || !Create()) {
     Hide();
@@ -71,14 +107,12 @@ RECT InputStripWindow::Update(const commands::Preedit::InputStrip& strip,
     Hide();
     return {};
   }
-  const int x = std::clamp<int>(caret.left, work_area.left, work_area.right - width);
-  int y = caret.bottom + px(5);
-  if (y + height > work_area.bottom) y = caret.top - px(5) - height;
-  y = std::clamp<int>(y, work_area.top, work_area.bottom - height);
+  const RECT bounds = PositionStrip(caret, work_area, width, height, px(5), candidate);
   strip_ = strip;
-  SetWindowPos(window_, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  SetWindowPos(window_, HWND_TOPMOST, bounds.left, bounds.top, width, height,
+               SWP_NOACTIVATE | SWP_SHOWWINDOW);
   InvalidateRect(window_, nullptr, FALSE);
-  return {x, y, x + width, y + height};
+  return bounds;
 }
 
 void InputStripWindow::Hide() {

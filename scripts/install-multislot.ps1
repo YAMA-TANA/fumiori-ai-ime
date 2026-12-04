@@ -5,15 +5,15 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$MsiName = 'Yamatana-AI-IME-MOZC-Ver-2.4.3-beta-multislot-tuned-x64.msi'
+$MsiName = 'Yamatana-AI-IME-MOZC-Ver-2.4.4-beta-multislot-tuned-x64.msi'
 $Msi = Join-Path $PSScriptRoot $MsiName
 $Checksums = Join-Path $PSScriptRoot 'SHA256SUMS.txt'
 if (-not (Test-Path -LiteralPath $Msi -PathType Leaf)) {
     $ReleaseDir = Join-Path $PSScriptRoot '..\release'
     $Msi = Join-Path $ReleaseDir $MsiName
-    $Checksums = Join-Path $ReleaseDir 'SHA256SUMS-multislot-input-strip.txt'
+    $Checksums = Join-Path $ReleaseDir 'SHA256SUMS-multislot-input-strip-fix.txt'
 }
-$ProductVersion = '2.4.3.0'
+$ProductVersion = '2.4.4.0'
 $ProductNames = @('Fumiori AI IME', 'Yamatana AI IME')
 $RegistryPaths = @(
     'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',

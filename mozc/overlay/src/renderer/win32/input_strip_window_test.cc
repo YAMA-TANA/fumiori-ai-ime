@@ -7,6 +7,8 @@
 
 #include <wil/resource.h>
 
+#include "protocol/renderer_command.pb.h"
+#include "renderer/win32/window_manager.h"
 #include "testing/gunit.h"
 
 namespace mozc::renderer::win32 {
@@ -79,6 +81,56 @@ TEST(InputStripWindowTest, FollowsCaretWithoutActivatingAndHidesOnEmptyInput) {
 
   const RECT empty = window.Update({}, caret, work, 96);
   EXPECT_TRUE(IsRectEmpty(&empty));
+  EXPECT_FALSE(IsWindowVisible(handle));
+}
+
+TEST(InputStripWindowTest, FindsRoomBesideCandidateWindow) {
+  InputStripWindow window;
+  commands::Preedit::InputStrip reading;
+  reading.set_reading("にほんのけいざいせいさく");
+  const RECT work{0, 0, 1000, 600};
+  const RECT caret{925, 568, 925, 590};
+  const RECT candidate{650, 0, 1000, 600};
+  const RECT initial = window.Update(reading, caret, work, 96);
+  RECT overlap{};
+  ASSERT_TRUE(IntersectRect(&overlap, &initial, &candidate));
+
+  const RECT beside = window.Update(reading, caret, work, 96, &candidate);
+  EXPECT_FALSE(IsRectEmpty(&beside));
+  EXPECT_FALSE(IntersectRect(&overlap, &beside, &candidate));
+  EXPECT_GE(beside.left, work.left);
+  EXPECT_LE(beside.right, candidate.left);
+
+  // Even if the candidate window fills the working area, the strip stays up.
+  const RECT crowded = window.Update(reading, caret, work, 96, &work);
+  EXPECT_TRUE(EqualRect(&crowded, &initial));
+  const HWND handle = FindWindowW(L"FumioriInputStrip", nullptr);
+  ASSERT_NE(handle, nullptr);
+  EXPECT_TRUE(IsWindowVisible(handle));
+}
+
+TEST(InputStripWindowTest, UsesCompositionTargetWhenNoCaretIsAvailable) {
+  WindowManager manager;
+  manager.Initialize();
+  ASSERT_TRUE(manager.IsAvailable());
+
+  commands::RendererCommand command;
+  command.set_type(commands::RendererCommand::UPDATE);
+  command.set_visible(true);
+  auto* target = command.mutable_application_info()->mutable_composition_target();
+  target->mutable_top_left()->set_x(120);
+  target->mutable_top_left()->set_y(100);
+  target->set_line_height(23);
+  command.mutable_output()->mutable_preedit()->mutable_input_strip()->set_reading(
+      "わたしのいのち");
+
+  manager.UpdateLayout(command);
+  const HWND handle = FindWindowW(L"FumioriInputStrip", nullptr);
+  ASSERT_NE(handle, nullptr);
+  EXPECT_TRUE(IsWindowVisible(handle));
+
+  command.mutable_output()->clear_preedit();
+  manager.UpdateLayout(command);
   EXPECT_FALSE(IsWindowVisible(handle));
 }
 

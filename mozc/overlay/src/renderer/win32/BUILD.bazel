@@ -301,6 +301,7 @@ mozc_cc_test(
         "//bazel/win32:gdi32",
         "//bazel/win32:user32",
         "//protocol:commands_cc_proto",
+        "//protocol:renderer_cc_proto",
         "//testing:gunit_main",
         "@com_microsoft_wil//:wil",
     ],

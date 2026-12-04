@@ -16,7 +16,7 @@ class InputStripWindow {
   InputStripWindow& operator=(const InputStripWindow&) = delete;
 
   RECT Update(const commands::Preedit::InputStrip& strip, const RECT& caret,
-              const RECT& work_area, int dpi);
+              const RECT& work_area, int dpi, const RECT* candidate = nullptr);
   void Hide();
   void AsyncHide();
   void AsyncClose();
