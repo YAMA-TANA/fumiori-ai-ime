@@ -65,10 +65,14 @@ def main():
     if args.temperature <= 0 or args.batch_size <= 0:
         parser.error("temperature and batch size must be positive")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = (
+        torch.bfloat16 if device.type == "cuda" and torch.cuda.is_bf16_supported()
+        else (torch.float16 if device.type == "cuda" else torch.float32)
+    )
     tokenizer = AutoTokenizer.from_pretrained(args.teacher, local_files_only=True)
     model = ModernBertForSequenceClassification.from_pretrained(
         args.teacher, local_files_only=True,
-        torch_dtype=torch.float16 if device.type == "cuda" else torch.float32,
+        torch_dtype=dtype,
     ).to(device).eval()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.dataset.open(encoding="utf-8") as source, args.output.open("w", encoding="utf-8") as output:
@@ -80,6 +84,8 @@ def main():
             for sample in distill(model, tokenizer, samples, device, args.batch_size, args.temperature):
                 output.write(json.dumps(sample, ensure_ascii=False) + "\n")
                 count += 1
+            if count % 320 == 0:
+                print(f"distilled {count} sentences...", flush=True)
     print(f"{count} teacher-annotated sentences")
 
 

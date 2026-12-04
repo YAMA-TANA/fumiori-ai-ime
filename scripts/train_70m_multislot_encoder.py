@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from itertools import islice
 import json
+import math
 from pathlib import Path
 import sys
 
@@ -78,11 +79,11 @@ def make_batch(samples, tokenizer):
     )
 
 
-def run_scores(model, batch, device):
+def run_scores(model, batch, device, amp_dtype=torch.float16):
     ids, mask, indices, candidate_ids, candidate_mask, groups, soft = (
         t.to(device) for t in batch
     )
-    with torch.autocast(device.type, dtype=torch.float16, enabled=device.type == "cuda"):
+    with torch.autocast(device.type, dtype=amp_dtype, enabled=device.type == "cuda"):
         queries = model.queries(ids, mask, indices)
         candidates = model.candidates(candidate_ids, candidate_mask)
         scores = torch.einsum("sd,skd->sk", queries, candidates[groups.clamp_min(0)])
@@ -90,11 +91,11 @@ def run_scores(model, batch, device):
 
 
 @torch.inference_mode()
-def validate(model, loader, device):
+def validate(model, loader, device, amp_dtype=torch.float16):
     model.eval()
     correct = exact = total = sentences = 0
     for batch in loader:
-        scores, indices, _ = run_scores(model, batch, device)
+        scores, indices, _ = run_scores(model, batch, device, amp_dtype=amp_dtype)
         right = scores.argmax(dim=1).eq(0)
         correct += int(right.sum())
         total += len(right)
@@ -105,13 +106,44 @@ def validate(model, loader, device):
     return {"correct": correct, "slots": total, "exact": exact, "sentences": sentences}
 
 
-def copy_trainable_state(model):
-    weights = get_peft_model_state_dict(model.backbone)
+def copy_trainable_state(model, full_mode=False):
+    if full_mode:
+        weights = {
+            key: value.detach().cpu().clone()
+            for key, value in model.backbone.named_parameters()
+            if value.requires_grad
+        }
+    else:
+        weights = {
+            key: value.detach().cpu().clone()
+            for key, value in get_peft_model_state_dict(model.backbone).items()
+        }
     heads = {
         name: {key: value.detach().cpu().clone() for key, value in getattr(model, name).state_dict().items()}
         for name in ("slot_head", "candidate_head")
     }
-    return {key: value.detach().cpu().clone() for key, value in weights.items()}, heads
+    return weights, heads
+
+
+def apply_trainable_state(model, weights, heads, full_mode=False):
+    if full_mode:
+        params = dict(model.backbone.named_parameters())
+        with torch.no_grad():
+            for key, tensor in weights.items():
+                params[key].copy_(tensor.to(params[key].device, dtype=params[key].dtype))
+    else:
+        set_peft_model_state_dict(model.backbone, weights)
+    for name, state in heads.items():
+        getattr(model, name).load_state_dict(state)
+
+
+def lr_factor(step, total_steps, warmup_steps, schedule):
+    if schedule != "cosine" or total_steps <= 0:
+        return 1.0
+    if warmup_steps > 0 and step < warmup_steps:
+        return max(0.05, float(step + 1) / float(warmup_steps))
+    progress = min(1.0, max(0.0, float(step - warmup_steps) / max(1, total_steps - warmup_steps)))
+    return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * progress))
 
 
 def main():
@@ -123,11 +155,23 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--epochs", type=int, default=2)
     parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--grad-accum", type=int, default=1)
     parser.add_argument("--max-steps", type=int)
     parser.add_argument("--learning-rate", type=float, default=2e-4)
+    parser.add_argument("--head-lr", type=float)
+    parser.add_argument("--weight-decay", type=float, default=0.01)
+    parser.add_argument("--lr-schedule", choices=["constant", "cosine"], default="constant")
+    parser.add_argument("--warmup-ratio", type=float, default=0.05)
+    parser.add_argument("--temperature", type=float, default=0.07)
+    parser.add_argument("--teacher-weight", type=float, default=0.3)
     parser.add_argument("--score-margin", type=float, default=0.0)
     parser.add_argument("--hardest-slot-weight", type=float, default=0.0)
+    parser.add_argument("--train-mode", choices=["lora", "full"], default="lora")
     parser.add_argument("--lora-layers", type=int)
+    parser.add_argument("--lora-r", type=int, default=8)
+    parser.add_argument("--lora-alpha", type=int, default=16)
+    parser.add_argument("--unfreeze-embeddings", action="store_true")
+    parser.add_argument("--precision", choices=["auto", "fp16", "bf16"], default="auto")
     parser.add_argument("--validation", type=Path)
     parser.add_argument("--validation-limit", type=int, default=192)
     parser.add_argument("--validation-interval", type=int, default=500)
@@ -140,6 +184,8 @@ def main():
         parser.error("output must not replace the source checkpoint")
     if args.learning_rate <= 0 or args.validation_interval < 1 or args.validation_limit < 1:
         parser.error("learning rate and validation sizes must be positive")
+    if args.grad_accum < 1 or args.temperature <= 0 or args.teacher_weight < 0:
+        parser.error("grad-accum and temperature must be positive; teacher-weight must be non-negative")
     if args.patience < 0 or ((args.snapshot_best or args.patience) and not args.validation):
         parser.error("snapshot and early stopping require validation; patience cannot be negative")
     if not 0 <= args.hardest_slot_weight <= 1:
@@ -147,20 +193,42 @@ def main():
 
     torch.manual_seed(24)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_bf16 = (
+        device.type == "cuda"
+        and (args.precision == "bf16" or (args.precision == "auto" and torch.cuda.is_bf16_supported()))
+    )
+    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
     tokenizer = AutoTokenizer.from_pretrained(base, local_files_only=True)
     backbone = ModernBertModel.from_pretrained(
         base, attn_implementation="sdpa", local_files_only=True,
     )
-    encoder = get_peft_model(backbone, LoraConfig(
-        r=8, lora_alpha=16, target_modules=["Wqkv", "Wo", "Wi"], lora_dropout=0.05,
-    ))
-    layers = args.lora_layers or (backbone.config.num_hidden_layers + 1) // 2
-    if not 1 <= layers <= backbone.config.num_hidden_layers:
-        parser.error("lora-layers must fit the backbone")
-    for name, parameter in encoder.named_parameters():
-        if "lora_" in name and ".layers." in name:
-            layer = int(name.split(".layers.", 1)[1].split(".", 1)[0])
-            parameter.requires_grad_(layer >= backbone.config.num_hidden_layers - layers)
+    full_mode = args.train_mode == "full"
+    if full_mode:
+        encoder = backbone
+        layers = args.lora_layers or backbone.config.num_hidden_layers
+        if not 1 <= layers <= backbone.config.num_hidden_layers:
+            parser.error("lora-layers must fit the backbone")
+        min_layer = backbone.config.num_hidden_layers - layers
+        for name, parameter in encoder.named_parameters():
+            if "tok_embeddings" in name:
+                parameter.requires_grad_(args.unfreeze_embeddings)
+            elif ".layers." in name:
+                layer = int(name.split(".layers.", 1)[1].split(".", 1)[0])
+                parameter.requires_grad_(layer >= min_layer)
+            else:
+                parameter.requires_grad_(True)
+    else:
+        encoder = get_peft_model(backbone, LoraConfig(
+            r=args.lora_r, lora_alpha=args.lora_alpha,
+            target_modules=["Wqkv", "Wo", "Wi"], lora_dropout=0.05,
+        ))
+        layers = args.lora_layers or (backbone.config.num_hidden_layers + 1) // 2
+        if not 1 <= layers <= backbone.config.num_hidden_layers:
+            parser.error("lora-layers must fit the backbone")
+        for name, parameter in encoder.named_parameters():
+            if "lora_" in name and ".layers." in name:
+                layer = int(name.split(".layers.", 1)[1].split(".", 1)[0])
+                parameter.requires_grad_(layer >= backbone.config.num_hidden_layers - layers)
     model = MultiSlotEncoder(encoder).to(device)
     if args.resume:
         heads = torch.load(args.resume / "heads.pt", map_location="cpu", weights_only=True)
@@ -170,10 +238,23 @@ def main():
         samples = [json.loads(line) for line in handle if line.strip()]
     loader = DataLoader(samples, batch_size=args.batch_size, shuffle=True,
                         collate_fn=lambda rows: make_batch(rows, tokenizer))
-    optimizer = torch.optim.AdamW(
-        [p for p in model.parameters() if p.requires_grad], lr=args.learning_rate,
-    )
-    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
+    backbone_params = [p for p in model.backbone.parameters() if p.requires_grad]
+    head_params = [
+        p for name in ("slot_head", "candidate_head")
+        for p in getattr(model, name).parameters() if p.requires_grad
+    ]
+    head_lr = args.head_lr if args.head_lr is not None else args.learning_rate
+    param_groups = [
+        {"params": backbone_params, "lr": args.learning_rate, "base_lr": args.learning_rate},
+        {"params": head_params, "lr": head_lr, "base_lr": head_lr},
+    ]
+    optimizer = torch.optim.AdamW(param_groups, weight_decay=args.weight_decay)
+    use_scaler = device.type == "cuda" and not use_bf16
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+    total_opt_steps = (len(loader) * args.epochs + args.grad_accum - 1) // args.grad_accum
+    if args.max_steps:
+        total_opt_steps = min(total_opt_steps, args.max_steps)
+    warmup_steps = int(total_opt_steps * args.warmup_ratio) if args.lr_schedule == "cosine" else 0
     validation = None
     best = None
     history = []
@@ -187,16 +268,16 @@ def main():
 
     def measure():
         nonlocal best, unimproved
-        result = validate(model, validation, device)
+        result = validate(model, validation, device, amp_dtype=amp_dtype)
         history.append({"step": step, **result})
         print(f"validation step {step} {json.dumps(result)}", flush=True)
         selection = (result["correct"], result["exact"])
         if step == 0 and args.select_trained:
             return
         if best is None or selection > best[0]:
-            best = selection, step, copy_trainable_state(model)
+            best = selection, step, copy_trainable_state(model, full_mode=full_mode)
             unimproved = 0
-            if args.snapshot_best:
+            if args.snapshot_best and not full_mode:
                 adapter, heads = best[2]
                 args.snapshot_best.parent.mkdir(parents=True, exist_ok=True)
                 temporary = args.snapshot_best.with_suffix(".tmp")
@@ -209,11 +290,12 @@ def main():
         measure()
 
     stop = False
+    micro = 0
+    optimizer.zero_grad(set_to_none=True)
     for _ in range(args.epochs):
         for batch in loader:
-            optimizer.zero_grad(set_to_none=True)
-            scores, row_indices, soft = run_scores(model, batch, device)
-            logits = scores / 0.07
+            scores, row_indices, soft = run_scores(model, batch, device, amp_dtype=amp_dtype)
+            logits = scores / args.temperature
             slot_loss = F.cross_entropy(
                 logits, torch.zeros(scores.size(0), dtype=torch.long, device=device),
                 reduction="none",
@@ -227,18 +309,33 @@ def main():
                 gap = scores[:, 0] - scores[:, 1:].amax(dim=1)
                 loss = loss + 2.0 * F.relu(args.score_margin - gap).mean()
             labeled = soft.sum(dim=1) > 0
-            if labeled.any():
-                loss = loss + 0.3 * F.kl_div(
+            if labeled.any() and args.teacher_weight > 0:
+                loss = loss + args.teacher_weight * F.kl_div(
                     logits[labeled].log_softmax(dim=1), soft[labeled], reduction="batchmean",
                 )
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
+            scaled_loss = loss / args.grad_accum
+            if use_scaler:
+                scaler.scale(scaled_loss).backward()
+            else:
+                scaled_loss.backward()
+            micro += 1
+            if micro % args.grad_accum != 0:
+                continue
+            factor = lr_factor(step, total_opt_steps, warmup_steps, args.lr_schedule)
+            for group in optimizer.param_groups:
+                group["lr"] = group["base_lr"] * factor
+            if use_scaler:
+                scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            scaler.step(optimizer)
-            scaler.update()
+            if use_scaler:
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
             step += 1
             if step == 1 or step % 50 == 0:
-                print(f"{device} step {step} loss={loss.item():.4f}", flush=True)
+                print(f"{device} step {step} loss={loss.item():.4f} lr={optimizer.param_groups[0]['lr']:.2e}", flush=True)
             if validation is not None and step % args.validation_interval == 0:
                 measure()
             stop = bool((args.max_steps and step >= args.max_steps) or
@@ -252,12 +349,13 @@ def main():
     selected = step
     if best is not None:
         _, selected, (weights, heads) = best
-        set_peft_model_state_dict(encoder, weights)
+        apply_trainable_state(model, weights, heads, full_mode=full_mode)
     else:
-        _, heads = copy_trainable_state(model)
+        _, heads = copy_trainable_state(model, full_mode=full_mode)
     args.output.mkdir(parents=True, exist_ok=True)
     torch.save(heads, args.output / "heads.pt")
-    encoder.merge_and_unload().save_pretrained(args.output)
+    saved_backbone = encoder if full_mode else encoder.merge_and_unload()
+    saved_backbone.save_pretrained(args.output)
     tokenizer.save_pretrained(args.output)
     (args.output / "training_metrics.json").write_text(
         json.dumps({"steps": step, "selected_step": selected, "validation": history}, indent=2) + "\n",

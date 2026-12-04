@@ -116,6 +116,101 @@ def combination_examples(path, builder, excluded):
     return result
 
 
+def frame_examples(path, builder, excluded, rng, pairs, triples):
+    by_family = defaultdict(list)
+    examples = []
+    seen = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        family, reading, options, lefts_raw, rights_raw = line.split("\t")
+        candidates = list(dict.fromkeys(options.split("/")))
+        if len(candidates) < 2:
+            continue
+        gold = candidates[0]
+        lefts = [text.strip() for text in lefts_raw.split("|") if text.strip()]
+        rights = [text.strip() for text in rights_raw.split("|") if text.strip()]
+        focal = {"read": reading, "candidates": candidates}
+        left_parsed = [(text, unambiguous(builder.slots(text))) for text in lefts]
+        right_parsed = [(text, unambiguous(builder.slots(text))) for text in rights]
+        for left_text, left_slots in left_parsed:
+            for right_text, right_slots in right_parsed:
+                key = sentence_key(left_text + gold + right_text)
+                if key in excluded or key in seen:
+                    continue
+                seen.add(key)
+                slots = [*left_slots, focal, *right_slots]
+                if 2 <= len(slots) <= MAX_SLOTS:
+                    examples.append(example(slots))
+                    by_family[family].append((gold, left_slots, focal, right_slots))
+                if rng.random() < 0.35:
+                    examples.append(example([focal], left_text, right_text))
+                if len(left_slots) > 2 or len(right_slots) > 2:
+                    cropped = [*left_slots[-2:], focal, *right_slots[:2]]
+                    before = "".join(slot["candidates"][0] for slot in left_slots[:-2])
+                    after = "".join(slot["candidates"][0] for slot in right_slots[2:])
+                    if 2 <= len(cropped) <= MAX_SLOTS and rng.random() < 0.35:
+                        examples.append(example(cropped, before, after))
+
+    period = {"read": "。", "candidates": ["。"]}
+    comma = {"read": "、", "candidates": ["、"]}
+    pair_pool = []
+    for family, entries in by_family.items():
+        by_gold = defaultdict(list)
+        for item in entries:
+            by_gold[item[0]].append(item)
+        golds = list(by_gold)
+        if len(golds) < 2:
+            continue
+        for i, first_gold in enumerate(golds):
+            for second_gold in golds[i + 1:]:
+                pair_pool.append((by_gold[first_gold], by_gold[second_gold]))
+    if pair_pool:
+        for index in range(pairs):
+            group_a, group_b = rng.choice(pair_pool)
+            if rng.random() < 0.5:
+                group_a, group_b = group_b, group_a
+            _, left1, focal1, right1 = rng.choice(group_a)
+            _, left2, focal2, right2 = rng.choice(group_b)
+            # Mix sentence-boundary pairs with compact intra-sentence pairs so
+            # two same-reading slots in one clause stay locally bound.
+            mode = index % 3
+            if mode == 0:
+                slots = [*left1, focal1, *right1, period, *left2, focal2, *right2]
+                if len(slots) > MAX_SLOTS:
+                    slots = [*left1[-2:], focal1, *right1[:2], period, *left2[-2:], focal2, *right2[:2]]
+            elif mode == 1:
+                slots = [*left1[-1:], focal1, *right1[:1], comma, *left2[-1:], focal2, *right2[:1]]
+            else:
+                slots = [*left1[-1:], focal1, *right1[:1], *left2[-1:], focal2, *right2[:1]]
+            if len(slots) <= MAX_SLOTS:
+                text = "".join(slot["candidates"][0] for slot in slots)
+                if sentence_key(text) not in excluded:
+                    examples.append(example(slots))
+
+    triple_families = []
+    for family, entries in by_family.items():
+        by_gold = defaultdict(list)
+        for item in entries:
+            by_gold[item[0]].append(item)
+        if len(by_gold) >= 3:
+            triple_families.append(list(by_gold.values()))
+    if triple_families:
+        for index in range(triples):
+            groups = rng.sample(rng.choice(triple_families), 3)
+            parts = []
+            for group in groups:
+                _, left_s, focal_s, right_s = rng.choice(group)
+                parts.append([*left_s[-2:], focal_s, *right_s[:1]])
+            sep = comma if index % 2 else period
+            slots = [*parts[0], sep, *parts[1], sep, *parts[2]]
+            if len(slots) <= MAX_SLOTS:
+                text = "".join(slot["candidates"][0] for slot in slots)
+                if sentence_key(text) not in excluded:
+                    examples.append(example(slots))
+    return examples
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--annotations", type=Path, required=True)
@@ -127,8 +222,12 @@ def main():
     parser.add_argument("--repeat-focus", type=int, default=3)
     parser.add_argument("--combinations", type=Path)
     parser.add_argument("--repeat-combinations", type=int, default=1)
+    parser.add_argument("--frames", type=Path)
+    parser.add_argument("--frame-pairs", type=int, default=1200)
+    parser.add_argument("--frame-triples", type=int, default=400)
+    parser.add_argument("--repeat-frames", type=int, default=1)
     args = parser.parse_args()
-    if min(args.background, args.pairs, args.repeat_focus, args.repeat_combinations) < 1:
+    if min(args.background, args.pairs, args.repeat_focus, args.repeat_combinations, args.repeat_frames) < 1:
         parser.error("sample sizes must be positive")
     rng = random.Random(2409)
     excluded = {sentence_key("".join(conversion(case, i)[1])) for i, case in enumerate(CASES)}
@@ -144,10 +243,16 @@ def main():
     samples.extend(focused * args.repeat_focus)
     combined = combination_examples(args.combinations, builder, excluded) if args.combinations else []
     samples.extend(combined * args.repeat_combinations)
+    framed = (
+        frame_examples(args.frames, builder, excluded, rng, args.frame_pairs, args.frame_triples)
+        if args.frames else []
+    )
+    samples.extend(framed * args.repeat_frames)
     rng.shuffle(samples)
     write_jsonl(args.output, samples)
     print(f"{len(rows)} annotated spans, {len(focused)} context examples, "
-          f"{len(combined)} multi-target examples, {len(samples)} training rows")
+          f"{len(combined)} multi-target examples, {len(framed)} frame examples, "
+          f"{len(samples)} training rows")
 
 
 if __name__ == "__main__":

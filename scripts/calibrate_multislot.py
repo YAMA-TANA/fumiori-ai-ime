@@ -15,10 +15,12 @@ from scripts.evaluate_multislot_retraining import Totals, corpus_requests
 
 
 def tune(ranker, cases):
-    presets = list(product((0.0, 0.004, 0.008, 0.012), (0.0, 0.01, 0.02, 0.025, 0.04)))
+    priors = (0.0, 0.002, 0.004, 0.006, 0.008, 0.012)
+    explicit_margins = (0.0, 0.005, 0.01, 0.015, 0.02, 0.025, 0.03, 0.04)
+    presets = list(product(priors, explicit_margins))
     totals = {item: Totals() for item in presets}
-    live_margins = (0.02, 0.025, 0.04, 0.055)
-    rt_totals = {item: Totals() for item in product((0.0, 0.004, 0.008, 0.012), live_margins)}
+    live_margins = (0.01, 0.015, 0.02, 0.025, 0.03, 0.04, 0.055)
+    rt_totals = {item: Totals() for item in product(priors, live_margins)}
     words = list(dict.fromkeys(c["text"] for request, _ in cases for segment in request["segments"]
                                for c in segment["candidates"]))
     for i in range(0, len(words), 96):
