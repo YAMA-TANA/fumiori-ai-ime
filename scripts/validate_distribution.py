@@ -101,12 +101,16 @@ def validate(msi_path: Path, admin_root: Path) -> None:
     required = (
         "mozc_tip32.dll", "mozc_tip64.dll", "mozc_server.exe",
         "YamatanaAIIME.exe",
-        "dual-encoder-70m-fp16.onnx", "dual-encoder-70m-int8.onnx",
+        "dual-encoder-70m-int8.onnx",
         "ruri-ime-lora3-fp16.onnx", "ruri-ime-lora3-int8.onnx",
         "ruri-ime-lora6-fp16.onnx", "ruri-ime-lora6-int8.onnx",
         "PRIVACY.md", "LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md",
         "tokenizer.json",
     )
+    if os.environ.get("YAMATANA_BUNDLE_MULTISLOT"):
+        required += ("dual-encoder-v2-70m-fp16.onnx", "proj_heads.npz")
+    else:
+        required += ("dual-encoder-70m-fp16.onnx",)
     missing = [name for name in required if name not in names]
     if missing:
         raise AssertionError(f"Admin image missing: {', '.join(missing)}")

@@ -10,7 +10,12 @@ from __future__ import annotations
 import math
 import logging
 import threading
+from collections import OrderedDict
+import json
+from pathlib import Path
 from typing import Any, Dict, List, Sequence
+
+from ranker.typo_corrector import permits_typo_promotion
 
 from ranker.onnx_dual_encoder_base import (
     OnnxDualEncoderIMEReranker as _BaseRanker,
@@ -36,8 +41,12 @@ try:
     from ranker.scoring import (
         should_block_katakana_demotion,
         should_protect_hiragana_mozc_top,
+        english_continuation,
     )
 except Exception:  # Lightweight unit-test stubs may omit ranker.scoring.
+    def english_continuation(raw_ascii, preceding_text, candidate):
+        return False
+
     def should_block_katakana_demotion(
         winner_text: str, mozc_top_text: str, reading: str, alternatives: Sequence[str]
     ) -> bool:
@@ -170,8 +179,32 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        self._multislot_cache = OrderedDict()
+        self.multislot_rank_prior = 0.008
+        self.multislot_explicit_margin = 0.025
+        self.multislot_realtime_margin = 0.04
+        if getattr(self, "model_architecture", "v1") == "v2-multislot":
+            self._load_multislot_calibration()
         # Coalesce concurrent prefetch/Space requests for the same context.
         self._joint_context_lock = threading.RLock()
+
+    def _load_multislot_calibration(self) -> None:
+        path = Path(self.model_path).with_name("ranking_calibration.json")
+        if not path.is_file():
+            return
+        try:
+            calibration = json.loads(path.read_text(encoding="utf-8"))
+            keys = ("rank_prior", "explicit_margin", "realtime_margin")
+            values = [calibration[key] for key in keys]
+            if not all(type(value) in (int, float) and 0 <= value <= 0.2 for value in values):
+                raise ValueError("Unexpected score calibration")
+            if values[2] < values[1]:
+                raise ValueError("Live margin must not be lower than the explicit margin")
+        except (OSError, ValueError, KeyError, TypeError):
+            LOG.warning("Ignoring invalid Multi-Slot calibration at %s", path)
+            return
+        (self.multislot_rank_prior, self.multislot_explicit_margin,
+         self.multislot_realtime_margin) = values
 
     def _joint_context_vectors(self, queries: Sequence[str]):
         with self._joint_context_lock:
@@ -208,16 +241,14 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
         }
 
     def rank_batch(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        if getattr(self, "model_architecture", "") == "v2-multislot":
+            return self._decode_multislot(request, realtime=False)
         return self._decode_joint_batch(request, cache_only=False)
 
     def rank_realtime_batch(self, request: Dict[str, Any]) -> Dict[str, Any]:
-        """Zero-block live conversion path: dot-product only when cached.
-
-        Never runs synchronous ONNX inference on a live keystroke.  If any
-        context or candidate embedding is absent, queues asynchronous prefetch
-        for both sides so the very next keystroke hits 100% cache, and returns
-        the baseline Mozc order immediately in sub-millisecond time.
-        """
+        """Use cached candidates with bounded inline inference on a live key."""
+        if getattr(self, "model_architecture", "") == "v2-multislot":
+            return self._decode_multislot(request, realtime=True)
         return self._decode_joint_batch(request, cache_only=True)
 
     def record_feedback_batch(self, request: Dict[str, Any]) -> Dict[str, Any]:
@@ -234,6 +265,136 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
                 self.record_user_correction(reading, preceding, preferred, rejected)
         return self._prefetch_response(request)
 
+    def _english_winner(self, segment: Dict[str, Any]):
+        if not getattr(self, "seamless_english", False) or not getattr(self, "auto_english_phrase", True):
+            return None
+        raw = str(segment.get("raw_ascii", ""))
+        preceding = str(segment.get("preceding_text", ""))
+        for candidate in segment["candidates"]:
+            if english_continuation(raw, preceding, _candidate_text(candidate)):
+                return str(candidate["id"])
+        return None
+
+    def _multislot_vectors(self, request):
+        segments = request["segments"]
+        composition = request.get("composition")
+        if composition is None:
+            readings = tuple(str(segment["read"]) for segment in segments)
+            offsets = list(range(len(readings)))
+            before = str(segments[0].get("preceding_text", ""))
+            after = str(segments[-1].get("following_text", ""))
+        else:
+            readings = tuple(composition["readings"])
+            offsets = [int(segment["id"][1:]) for segment in segments]
+            before = composition["preceding_text"]
+            after = composition["following_text"]
+        limit = self.context_chars if self.context_enabled else 0
+        before = before[-limit:] if limit else ""
+        after = after[:limit]
+        key = before, readings, after
+        with self._cache_lock:
+            cached = self._multislot_cache.get(key)
+            if cached is not None:
+                self._multislot_cache.move_to_end(key)
+        if cached is None:
+            self._bump_stat("context_misses")
+            cached = self.encode_slots(before, readings, after)
+            with self._cache_lock:
+                self._multislot_cache[key] = cached
+                if len(self._multislot_cache) > 128:
+                    self._multislot_cache.popitem(last=False)
+        else:
+            self._bump_stat("context_hits")
+        return cached[offsets]
+
+    def rank(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        if getattr(self, "model_architecture", "") != "v2-multislot":
+            return super().rank(request)
+        if not request.get("candidates"):
+            return {"request_id": request.get("request_id", 0), "candidates": []}
+        segment = {**request, "id": "s0"}
+        result = self._decode_multislot({"segments": [segment]}, realtime=False)
+        winner = result["segments"][0]["winner_id"]
+        ordered = sorted(request["candidates"], key=lambda item: str(item["id"]) != winner)
+        return {
+            "request_id": request.get("request_id", 0),
+            "candidates": [
+                {"id": str(item["id"]), "score": float(-i), "rank": i + 1}
+                for i, item in enumerate(ordered)
+            ],
+        }
+
+    def _decode_multislot(self, request, *, realtime):
+        result = self._baseline_batch_response(request)
+        segments = request.get("segments", [])
+        if not segments:
+            return result
+        self._mark_live_activity()
+        words = [
+            [str(c.get("surface") or _candidate_text(c)) for c in segment.get("candidates", [])]
+            for segment in segments
+        ]
+        unique = list(dict.fromkeys(word for row in words for word in row if word))
+        if realtime:
+            with self._cache_lock:
+                missing = [word for word in unique if word not in self.candidate_cache]
+            if len(missing) > 24:
+                self.prefetch_candidate_batch_async(request)
+                self._bump_stat("realtime_misses")
+                return _NonCacheableBatchResponse(result)
+            self.preload_candidates(missing, persist=False)
+        else:
+            self.preload_candidates(unique)
+        vectors = self._multislot_vectors(request)
+        for index, (segment, alternatives, vector) in enumerate(zip(segments, words, vectors)):
+            if len(alternatives) <= 1 or not all(alternatives):
+                continue
+            prefix = str(segment.get("preceding_text", ""))
+            suffix = str(segment.get("following_text", ""))
+            reading = str(segment["read"])
+            candidates = segment["candidates"]
+            full_candidates = [{**item, "text": word} for item, word in zip(candidates, alternatives)]
+            deterministic = self._deterministic_rank_without_context(prefix, suffix, reading, full_candidates)
+            if deterministic is not None and not any(
+                str(item["id"]) == str(deterministic[0]["id"]) and item.get("typing_correction")
+                for item in candidates
+            ):
+                winner_id = str(deterministic[0]["id"])
+                result["segments"][index].update(winner_id=winner_id, confidence=0.95)
+                continue
+            english = self._english_winner(segment)
+            if english is not None:
+                self._bump_stat("english_auto_hits")
+                result["segments"][index].update(winner_id=english, confidence=0.95)
+                continue
+            scores = [float(vector @ self.get_candidate_embedding(word)) - self.multislot_rank_prior * rank
+                      for rank, word in enumerate(alternatives)]
+            order = sorted(range(len(scores)), key=scores.__getitem__, reverse=True)
+            winner, runner = order[:2]
+            margin = scores[winner] - scores[runner]
+            required_margin = self.multislot_realtime_margin if realtime else self.multislot_explicit_margin
+            if winner == 0 or margin < required_margin:
+                continue
+            if should_protect_hiragana_mozc_top(alternatives[winner], alternatives[0], reading, suffix):
+                continue
+            if self.katakana_guard and should_block_katakana_demotion(
+                alternatives[winner], alternatives[0], reading, alternatives,
+            ):
+                self._bump_stat("katakana_blocks")
+                continue
+            confidence = min(0.98, 0.65 + margin)
+            if candidates[winner].get("typing_correction"):
+                if not permits_typo_promotion(
+                    str(segment.get("raw_ascii", "")), reading, gain=scores[winner] - scores[0],
+                    margin=margin, enabled=self.typo_auto_commit_live,
+                ):
+                    continue
+                self._bump_stat("typo_correction_hits")
+                confidence = max(confidence, 0.9)
+            result["segments"][index].update(winner_id=str(candidates[winner]["id"]),
+                                               confidence=round(confidence, 4))
+        return dict(result)
+
     def _decode_joint_batch(
         self, request: Dict[str, Any], *, cache_only: bool
     ) -> Dict[str, Any]:
@@ -243,6 +404,22 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
             return {"request_id": request_id, "segments": []}
         if hasattr(self, "_mark_live_activity"):
             self._mark_live_activity()
+
+        english_winners = {
+            str(segment["id"]): winner
+            for segment in segments
+            if (winner := self._english_winner(segment)) is not None
+        }
+        if english_winners:
+            rest = {**request, "segments": [segment for segment in segments
+                                           if str(segment["id"]) not in english_winners]}
+            remaining = self._decode_joint_batch(rest, cache_only=cache_only)
+            by_id = {item["id"]: item for item in remaining["segments"]}
+            for key, winner in english_winners.items():
+                by_id[key] = {"id": key, "winner_id": winner, "confidence": 0.95}
+            self._bump_stat("english_auto_hits", len(english_winners))
+            combined = {"request_id": request_id, "segments": [by_id[str(s["id"])] for s in segments]}
+            return _NonCacheableBatchResponse(combined) if isinstance(remaining, _NonCacheableBatchResponse) else combined
 
         domain_hint = str(getattr(self, "domain_hint", ""))
         if cache_only:
@@ -613,6 +790,8 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
                             elif seg_delta >= 0.22 and seg_margin >= 0.15:
                                 confidence = max(confidence, _CONFIDENT_PATH)
 
+            if winner > 0 and candidates[winner].get("typing_correction"):
+                winner, confidence = 0, 0.5
             output.append({
                 "id": str(segment.get("id", f"s{i}")),
                 "winner_id": str(candidates[winner]["id"]),
@@ -626,6 +805,9 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
         if not segments:
             return {"request_id": request.get("request_id", "prefetch"),
                     "segments": []}
+        if getattr(self, "model_architecture", "") == "v2-multislot":
+            self._multislot_vectors(request)
+            return self._prefetch_response(request)
         # Bound background prefetch to the latest 4 segments so long 10-24
         # segment compositions never flood the CPU with Cartesian alternatives.
         bounded_segments = segments[-4:] if len(segments) > 4 else segments
@@ -650,8 +832,9 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
         if not segments:
             return {"request_id": request.get("request_id", "prefetch"),
                     "segments": []}
+        v2 = getattr(self, "model_architecture", "") == "v2-multislot"
         self.preload_candidates([
-            _candidate_text(candidate)
+            str(candidate.get("surface") or _candidate_text(candidate)) if v2 else _candidate_text(candidate)
             for segment in segments
             for candidate in segment.get("candidates", [])
             if _candidate_text(candidate)

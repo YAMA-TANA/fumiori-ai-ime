@@ -66,6 +66,21 @@ all_datas = [
     ('docs/README_DISTRIBUTION_JA.md', 'documents'),
 ]
 
+if multislot_dir := os.environ.get("YAMATANA_BUNDLE_MULTISLOT"):
+    replaced = {"dual-encoder-70m-fp16.onnx", "tokenizer.json"}
+    all_datas = [
+        (source, destination) for source, destination in all_datas
+        if destination != "models/onnx" or Path(source).name not in replaced
+    ]
+    for filename in ("dual-encoder-v2-70m-fp16.onnx", "proj_heads.npz", "tokenizer.json"):
+        source = Path(multislot_dir).resolve() / filename
+        if not source.is_file():
+            raise FileNotFoundError(source)
+        all_datas.append((str(source), "models/onnx"))
+    calibration = Path(multislot_dir).resolve() / "ranking_calibration.json"
+    if calibration.is_file():
+        all_datas.append((str(calibration), "models/onnx"))
+
 all_hidden = [
     'pystray',
     'pystray._win32',
@@ -88,6 +103,8 @@ all_hidden = [
     'ranker.onnx_ranker',
     'ranker.onnx_dual_encoder_base',
     'ranker.onnx_dual_encoder_ranker',
+    'ranker.multislot',
+    'ranker.typo_corrector',
     'ranker.custom_rules',
     'ranker.user_dictionary',
     'ranker.live_conversion',

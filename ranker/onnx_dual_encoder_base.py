@@ -226,6 +226,8 @@ class OnnxDualEncoderIMEReranker:
         )
         self.modeless_halfwidth = bool(self.settings.get("modeless_halfwidth", True))
         self.seamless_english = bool(self.settings.get("seamless_english", True))
+        self.auto_english_phrase = self.settings["auto_english_phrase"]
+        self.typo_auto_commit_live = self.settings["typo_correction"] and self.settings["typo_auto_commit_live"]
 
         available = set(ort.get_available_providers())
         requested = str(self.settings.get("compute_mode", "auto"))
@@ -261,6 +263,10 @@ class OnnxDualEncoderIMEReranker:
         prefer_int8 = os.environ.get("YAMATANA_PREFER_INT8", "").strip() in {"1", "true", "yes"}
         if model_path is not None:
             resolved_model = Path(model_path)
+        elif os.environ.get("YAMATANA_MULTISLOT_MODEL"):
+            resolved_model = Path(os.environ["YAMATANA_MULTISLOT_MODEL"])
+        elif (bundled := _resolve_first(("models/onnx/dual-encoder-v2-70m-fp16.onnx",))) is not None:
+            resolved_model = bundled
         elif use_gpu or not prefer_int8:
             resolved_model = _resolve_first((
                 "build/onnx-model-70m-dual-encoder/dual-encoder-70m-fp16.onnx",
@@ -282,7 +288,8 @@ class OnnxDualEncoderIMEReranker:
             raise FileNotFoundError(f"Dual-Encoder ONNX model not found (searched roots: {_runtime_roots()})")
 
         self.model_path = str(resolved_model.resolve())
-        tokenizer_path = _resolve_first((
+        adjacent_tokenizer = resolved_model.with_name("tokenizer.json")
+        tokenizer_path = adjacent_tokenizer if adjacent_tokenizer.is_file() else _resolve_first((
             "build/onnx-model-70m-dual-encoder/tokenizer.json",
             "models/onnx/tokenizer.json",
             "build/dual-encoder-70m/tokenizer.json",
@@ -300,6 +307,11 @@ class OnnxDualEncoderIMEReranker:
         options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         options.intra_op_num_threads = min(8, max(2, os.cpu_count() or 2))
         options.inter_op_num_threads = 1
+        if not use_gpu and resolved_model.with_name("proj_heads.npz").is_file():
+            # Short batch-1 sequences spend more time coordinating a large
+            # thread pool than computing on the Windows CPU.
+            options.intra_op_num_threads = 2
+            options.add_session_config_entry("session.intra_op.allow_spinning", "0")
 
         if provider_override:
             providers = provider_override
@@ -315,6 +327,30 @@ class OnnxDualEncoderIMEReranker:
         LOG.info("Initializing Dual-Encoder ONNX session from %s with providers %s...", self.model_path, providers)
         self.session = ort.InferenceSession(self.model_path, options, providers=providers)
         self.device = "gpu" if use_gpu else "cpu"
+        self.model_architecture = "v1"
+        self._slot_tokenizer = None
+        outputs = {output.name: output for output in self.session.get_outputs()}
+        if "embeddings" not in outputs and "last_hidden_state" in outputs:
+            from ranker.multislot import RuntimeTokenizer
+
+            path = resolved_model.with_name("proj_heads.npz")
+            width = outputs["last_hidden_state"].shape[-1]
+            self._slot_tokenizer = RuntimeTokenizer(Tokenizer.from_file(str(tokenizer_path)))
+            with np.load(path, allow_pickle=False) as heads:
+                self._projection_heads = {
+                    head: (
+                        heads[f"{head}_weight"].astype(np.float32),
+                        heads[f"{head}_bias"].astype(np.float32),
+                    )
+                    for head in ("slot_head", "candidate_head")
+                }
+            for weight, bias in self._projection_heads.values():
+                if (weight.shape != (width, width) or bias.shape != (width,)
+                        or not np.isfinite(weight).all() or not np.isfinite(bias).all()):
+                    raise ValueError(f"Invalid Multi-Slot projection heads in {path}")
+            self.model_architecture = "v2-multislot"
+        elif "embeddings" not in outputs:
+            raise ValueError(f"No supported outputs in ONNX model {resolved_model}")
 
         # In-memory candidate embedding cache (word -> 384-dim numpy array).
         # The persistent store below is float16 on disk; scoring remains
@@ -340,9 +376,13 @@ class OnnxDualEncoderIMEReranker:
             "user_correction_hits": 0,
             "custom_rule_hits": 0,
             "modeless_hits": 0,
+            "english_auto_hits": 0,
+            "typo_correction_hits": 0,
             "user_dict_hits": 0,
         }
         model_key = _model_fingerprint(Path(self.model_path))
+        if self._slot_tokenizer is not None:
+            model_key += ":" + _model_fingerprint(path) + ":" + _model_fingerprint(tokenizer_path)
         store_override = os.environ.get("YAMATANA_CANDIDATE_STORE")
         store_path = Path(
             candidate_store_path
@@ -419,8 +459,34 @@ class OnnxDualEncoderIMEReranker:
                 "input_ids": input_ids,
                 "attention_mask": attention_mask,
             }
+            if self._slot_tokenizer is not None:
+                hidden = self.session.run(["last_hidden_state"], ort_inputs)[0].astype(np.float32)
+                pooled = (hidden * attention_mask[..., None]).sum(axis=1)
+                pooled /= np.maximum(attention_mask.sum(axis=1, keepdims=True), 1)
+                return self._project_multislot(pooled, "candidate_head")
             outputs = self.session.run(["embeddings"], ort_inputs)[0]
         return outputs.astype(np.float32)
+
+    def _project_multislot(self, vectors: np.ndarray, head: str) -> np.ndarray:
+        weight, bias = self._projection_heads[head]
+        centered = vectors - vectors.mean(axis=-1, keepdims=True)
+        scaled = centered / np.sqrt((centered ** 2).mean(axis=-1, keepdims=True) + 1e-5)
+        # A small projection is cheaper on one thread than dispatching a
+        # second thread pool after ONNX Runtime finishes the forward pass.
+        projected = np.einsum("...i,ji->...j", scaled, weight, optimize=False) + bias
+        norms = np.linalg.norm(projected, axis=-1, keepdims=True)
+        return projected / np.maximum(norms, 1e-12)
+
+    def encode_slots(self, before: str, readings: Sequence[str], after: str) -> np.ndarray:
+        from ranker.multislot import pack_slots
+
+        with self._model_lock:
+            ids, positions = pack_slots(self._slot_tokenizer, before, readings, after)
+            attention = np.ones((1, len(ids)), dtype=np.int64)
+            hidden = self.session.run(["last_hidden_state"], {
+                "input_ids": np.asarray([ids], dtype=np.int64), "attention_mask": attention,
+            })[0][0, positions].astype(np.float32)
+        return self._project_multislot(hidden, "slot_head")
 
     def preload_candidates(self, words: Sequence[str], *, persist: bool = True) -> None:
         """Pre-compute and cache candidate embeddings in memory and on disk."""
@@ -435,7 +501,7 @@ class OnnxDualEncoderIMEReranker:
             missing = [word for word in missing if word not in persisted]
         if not missing:
             return
-        embeddings = self.encode_texts(missing, max_length=16)
+        embeddings = self.encode_texts(missing, max_length=24 if self._slot_tokenizer else 16)
         with self._cache_lock:
             for w, emb in zip(missing, embeddings):
                 self.candidate_cache[w] = emb
@@ -453,7 +519,7 @@ class OnnxDualEncoderIMEReranker:
             with self._cache_lock:
                 self.candidate_cache[word] = persisted
             return persisted
-        emb = self.encode_texts([word], max_length=16)[0]
+        emb = self.encode_texts([word], max_length=24 if self._slot_tokenizer else 16)[0]
         with self._cache_lock:
             self.candidate_cache[word] = emb
         self.candidate_store.put_many([word], emb.reshape(1, -1))
@@ -614,6 +680,7 @@ class OnnxDualEncoderIMEReranker:
         """Return live cache hit/miss and safety-gate telemetry."""
         with self._stats_lock:
             stats = dict(self._cache_stats)
+        stats["model_architecture"] = getattr(self, "model_architecture", "v1")
         with self._cache_lock:
             stats["context_cache_size"] = len(self.context_cache)
             stats["candidate_cache_size"] = len(self.candidate_cache)
@@ -828,6 +895,7 @@ class OnnxDualEncoderIMEReranker:
         self._last_live_activity_at = time.monotonic()
 
     def _warm_candidate_dictionary(self) -> None:
+        max_length = 24 if getattr(self, "model_architecture", "v1") == "v2-multislot" else 16
         """Fill the persistent candidate dictionary opportunistically."""
         # Let startup and initial interactive typing settle before doing bulk work.
         time.sleep(2.0)
@@ -856,7 +924,7 @@ class OnnxDualEncoderIMEReranker:
                 missing = self.candidate_store.missing_words(batch)
                 if missing:
                     self.candidate_store.put_many(
-                        missing, self.encode_texts(missing, max_length=16)
+                        missing, self.encode_texts(missing, max_length=max_length)
                     )
                     if not is_gpu:
                         # Keep idle background CPU gentle and prevent _model_lock starvation.
@@ -867,7 +935,7 @@ class OnnxDualEncoderIMEReranker:
                 missing = self.candidate_store.missing_words(batch)
                 if missing:
                     self.candidate_store.put_many(
-                        missing, self.encode_texts(missing, max_length=16)
+                        missing, self.encode_texts(missing, max_length=max_length)
                     )
             LOG.info(
                 "candidate dictionary warmup complete: %s words, persistent=%s, stored=%s",

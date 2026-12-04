@@ -493,6 +493,10 @@ def process_line(line: bytes, ranker: Any) -> Optional[bytes]:
                     ranker.modeless_halfwidth = bool(latest.get("modeless_halfwidth", True))
                 if hasattr(ranker, "seamless_english"):
                     ranker.seamless_english = bool(latest.get("seamless_english", True))
+                if hasattr(ranker, "auto_english_phrase"):
+                    ranker.auto_english_phrase = latest["auto_english_phrase"]
+                if hasattr(ranker, "typo_auto_commit_live"):
+                    ranker.typo_auto_commit_live = latest["typo_correction"] and latest["typo_auto_commit_live"]
                 payload = {"request_id": req_id, "ok": True}
                 return (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
             if cmd == "stats":

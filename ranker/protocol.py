@@ -98,7 +98,7 @@ def validate_request(message: Any) -> Dict[str, Any]:
 
 
 def _validate_candidates(
-    candidates: Any, max_candidates: int
+    candidates: Any, max_candidates: int, *, allow_surface: bool = False
 ) -> List[Dict[str, Any]]:
     if not isinstance(candidates, list) or not candidates:
         raise ProtocolError("candidates must be a non-empty array")
@@ -108,8 +108,10 @@ def _validate_candidates(
     seen = set()
     normalized: List[Dict[str, Any]] = []
     for item in candidates:
-        if not isinstance(item, dict) or set(item) != {"id", "text", "rank"}:
-            raise ProtocolError("candidate fields must be exactly id,text,rank")
+        required = {"id", "text", "rank"}
+        allowed = required | ({"surface", "typing_correction"} if allow_surface else set())
+        if not isinstance(item, dict) or not required <= item.keys() <= allowed:
+            raise ProtocolError("candidate fields are missing or unexpected")
         cid = _string(item["id"], "candidate.id", max_bytes=128)
         text = _string(item["text"], "candidate.text", max_bytes=4096)
         rank = item["rank"]
@@ -119,7 +121,14 @@ def _validate_candidates(
                 rank != len(normalized) + 1):
             raise ProtocolError("candidate.rank must be contiguous starting at 1")
         seen.add(cid)
-        normalized.append({"id": cid, "text": text, "rank": rank})
+        candidate = {"id": cid, "text": text, "rank": rank}
+        if "surface" in item:
+            candidate["surface"] = _string(item["surface"], "candidate.surface", max_bytes=4096)
+        if "typing_correction" in item:
+            if not isinstance(item["typing_correction"], bool):
+                raise ProtocolError("candidate.typing_correction must be boolean")
+            candidate["typing_correction"] = item["typing_correction"]
+        normalized.append(candidate)
     return normalized
 
 
@@ -133,7 +142,7 @@ def validate_batch_request(message: Any) -> Dict[str, Any]:
     if not isinstance(message, dict):
         raise ProtocolError("batch request must be an object")
     required = {"request_id", "inference_trigger", "segments"}
-    if set(message) != required:
+    if not required <= message.keys() <= required | {"composition"}:
         raise ProtocolError("batch request has unexpected or missing fields")
 
     request_id = _string(message["request_id"], "request_id", max_bytes=128)
@@ -161,13 +170,11 @@ def validate_batch_request(message: Any) -> Dict[str, Any]:
     total_candidates = 0
     normalized_segments: List[Dict[str, Any]] = []
     for segment in segments:
-        if not isinstance(segment, dict) or set(segment) != {
+        fields = {
             "id", "preceding_text", "following_text", "read", "candidates"
-        }:
-            raise ProtocolError(
-                "batch segment fields must be exactly id,preceding_text,"
-                "following_text,read,candidates"
-            )
+        }
+        if not isinstance(segment, dict) or not fields <= segment.keys() <= fields | {"raw_ascii"}:
+            raise ProtocolError("batch segment fields are missing or unexpected")
         segment_id = _string(segment["id"], "segment.id", max_bytes=64)
         if not segment_id or segment_id in seen_ids:
             raise ProtocolError("segment ids must be unique and non-empty")
@@ -176,23 +183,53 @@ def validate_batch_request(message: Any) -> Dict[str, Any]:
         following = _string(segment["following_text"], "segment.following_text")
         reading = _string(segment["read"], "segment.read", max_bytes=512)
         candidates = _validate_candidates(
-            segment["candidates"], MAX_CANDIDATES_PER_SEGMENT
+            segment["candidates"], MAX_CANDIDATES_PER_SEGMENT, allow_surface=True
         )
         total_candidates += len(candidates)
         if total_candidates > MAX_BATCH_CANDIDATES:
             raise ProtocolError("too many batch candidates")
-        normalized_segments.append({
+        normalized = {
             "id": segment_id,
             "preceding_text": preceding,
             "following_text": following,
             "read": reading,
             "candidates": candidates,
-        })
-    return {
+        }
+        if "raw_ascii" in segment:
+            raw_ascii = _string(segment["raw_ascii"], "segment.raw_ascii", max_bytes=512)
+            if raw_ascii and not all(" " <= ch <= "~" for ch in raw_ascii):
+                raise ProtocolError("segment.raw_ascii must contain printable ASCII")
+            normalized["raw_ascii"] = raw_ascii
+        normalized_segments.append(normalized)
+    result = {
         "request_id": request_id,
         "inference_trigger": inference_trigger,
         "segments": normalized_segments,
     }
+    if "composition" in message:
+        composition = message["composition"]
+        if not isinstance(composition, dict) or set(composition) != {
+            "preceding_text", "following_text", "readings"
+        }:
+            raise ProtocolError("invalid composition fields")
+        readings = composition["readings"]
+        if not isinstance(readings, list) or not 1 <= len(readings) <= MAX_SEGMENTS:
+            raise ProtocolError("invalid composition readings")
+        readings = [_string(reading, "composition.reading", max_bytes=512) for reading in readings]
+        for segment in normalized_segments:
+            identifier = segment["id"]
+            position = identifier[1:]
+            if not identifier.startswith("s") or not position.isascii() or not position.isdecimal():
+                raise ProtocolError("invalid composition segment identifier")
+            index = int(position)
+            if index >= len(readings) or readings[index] != segment["read"]:
+                raise ProtocolError("segment does not match composition")
+        result["composition"] = {
+            "preceding_text": _string(composition["preceding_text"], "composition.preceding_text"),
+            "following_text": _string(composition["following_text"], "composition.following_text"),
+            "readings": readings,
+        }
+    return result
 
 
 def validate_response(message: Any, request: Dict[str, Any]) -> Dict[str, Any]:

@@ -17,6 +17,8 @@ struct CandidateInput {
   std::string id;
   std::string value;
   int original_rank = 0;
+  std::string surface = {};
+  bool typing_correction = false;
 };
 
 struct RankedCandidate {
@@ -31,6 +33,10 @@ struct BatchSegmentInput {
   std::string following_text;
   std::string reading;
   std::vector<CandidateInput> candidates;
+  std::string raw_ascii = {};
+  std::string document_preceding_text = {};
+  std::string document_following_text = {};
+  std::vector<std::string> composition_readings = {};
 };
 
 struct BatchSegmentResult {

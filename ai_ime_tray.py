@@ -58,6 +58,13 @@ def _packaged_model_arguments(settings: dict[str, Any]) -> tuple[str, list[str]]
     if getattr(sys, "_MEIPASS", None):
         roots.append(Path(getattr(sys, "_MEIPASS")))
     roots.extend((ROOT, ROOT / "_internal"))
+    override = os.environ.get("YAMATANA_MULTISLOT_MODEL")
+    if override:
+        return "dual_encoder", ["--ensemble-model", str(Path(override).resolve())]
+    for root in roots:
+        path = root / "models" / "onnx" / "dual-encoder-v2-70m-fp16.onnx"
+        if path.is_file() and path.with_name("proj_heads.npz").is_file():
+            return "dual_encoder", ["--ensemble-model", str(path)]
     compute_mode = str(settings.get("compute_mode", "auto"))
     use_gpu = compute_mode in {"auto", "gpu"}
     if use_gpu:

@@ -47,6 +47,9 @@ if ($LASTEXITCODE -ne 0) { throw 'Mozc live conversion patch failed' }
 python (Join-Path $RepoRoot 'scripts\patch_mozc_modeless.py') --checkout $Checkout
 if ($LASTEXITCODE -ne 0) { throw 'Mozc modeless patch failed' }
 
+python (Join-Path $RepoRoot 'scripts\patch_mozc_input_features.py') --checkout $Checkout
+if ($LASTEXITCODE -ne 0) { throw 'Mozc English phrase and typing correction patch failed' }
+
 python (Join-Path $RepoRoot 'scripts\patch_mozc_installer_tray.py') --checkout $Checkout
 if ($LASTEXITCODE -ne 0) { throw 'Mozc installer tray patch failed' }
 

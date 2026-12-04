@@ -352,8 +352,22 @@ bool BuildBatchPayload(
   allowed->clear();
   std::ostringstream json;
   json << "{\"request_id\":\"" << *request_id
-       << "\",\"inference_trigger\":\"" << inference_trigger
-       << "\",\"segments\":[";
+       << "\",\"inference_trigger\":\"" << inference_trigger << '"';
+  const auto& composition = segments.front();
+  if (!composition.composition_readings.empty()) {
+    std::string escaped;
+    if (!EscapeJson(composition.document_preceding_text, &escaped)) return false;
+    json << ",\"composition\":{\"preceding_text\":\"" << escaped;
+    if (!EscapeJson(composition.document_following_text, &escaped)) return false;
+    json << "\",\"following_text\":\"" << escaped << "\",\"readings\":[";
+    for (size_t i = 0; i < composition.composition_readings.size(); ++i) {
+      if (!EscapeJson(composition.composition_readings[i], &escaped)) return false;
+      if (i != 0) json << ',';
+      json << '"' << escaped << '"';
+    }
+    json << "]}";
+  }
+  json << ",\"segments\":[";
   for (size_t segment_index = 0; segment_index < segments.size();
        ++segment_index) {
     const BatchSegmentInput& segment = segments[segment_index];
@@ -373,7 +387,12 @@ bool BuildBatchPayload(
     if (!EscapeJson(segment.following_text, &escaped)) return false;
     json << '\"' << escaped << "\",\"read\":";
     if (!EscapeJson(segment.reading, &escaped)) return false;
-    json << '\"' << escaped << "\",\"candidates\":[";
+    json << '\"' << escaped << '"';
+    if (!segment.raw_ascii.empty()) {
+      if (!EscapeJson(segment.raw_ascii, &escaped)) return false;
+      json << ",\"raw_ascii\":\"" << escaped << '"';
+    }
+    json << ",\"candidates\":[";
     for (size_t candidate_index = 0;
          candidate_index < segment.candidates.size(); ++candidate_index) {
       const CandidateInput& candidate = segment.candidates[candidate_index];
@@ -391,7 +410,13 @@ bool BuildBatchPayload(
       if (candidate_index) json << ',';
       json << "{\"id\":\"" << escaped_id << "\",\"text\":\""
            << escaped_value << "\",\"rank\":"
-           << candidate.original_rank << '}';
+           << candidate.original_rank;
+      if (!candidate.surface.empty() && candidate.surface != candidate.value) {
+        if (!EscapeJson(candidate.surface, &escaped)) return false;
+        json << ",\"surface\":\"" << escaped << '"';
+      }
+      if (candidate.typing_correction) json << ",\"typing_correction\":true";
+      json << '}';
     }
     json << "]}";
   }

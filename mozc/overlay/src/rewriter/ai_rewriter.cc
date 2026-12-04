@@ -20,6 +20,8 @@
 #include "converter/segments.h"
 #include "dictionary/dictionary_interface.h"
 #include "rewriter/ai_ranker_client.h"
+#include "rewriter/fumiori_input_settings.h"
+#include "rewriter/typo_corrector.h"
 
 namespace mozc {
 
@@ -598,9 +600,27 @@ std::string AppendIfNotAlreadyAtEnd(std::string base,
   return base;
 }
 
+std::string RawAsciiForSegment(const Segments& segments, size_t index,
+                               const composer::ComposerData& composer) {
+  const auto& segment = segments.conversion_segment(index);
+  size_t start = 0;
+  for (size_t i = 0; i < index; ++i) {
+    start += segments.conversion_segment(i).key_len();
+  }
+  std::string actual;
+  Util::Utf8SubString(composer.GetQueryForConversion(), start, segment.key_len(),
+                      &actual);
+  if (actual != segment.key()) return {};
+  std::string raw = composer.GetRawSubString(start, segment.key_len());
+  if (raw.size() > 512 || !std::all_of(raw.begin(), raw.end(),
+          [](unsigned char ch) { return ch >= 0x20 && ch <= 0x7e; })) return {};
+  return raw;
+}
+
 ai_ranker::BatchSegmentInput BuildBatchSegmentInput(
     const Segments& segments, size_t index, absl::string_view document_prefix,
-    absl::string_view document_suffix) {
+    absl::string_view document_suffix,
+    const composer::ComposerData* composer = nullptr) {
   const converter::Segment& segment = segments.conversion_segment(index);
   const std::vector<size_t> selected_indices =
       SelectDistinctCandidateSurfaces(segment);
@@ -618,12 +638,23 @@ ai_ranker::BatchSegmentInput BuildBatchSegmentInput(
     const converter::Candidate& candidate = segment.candidate(candidate_index);
     input.push_back({"c" + std::to_string(candidate_index),
                      CandidateFocusText(candidate.value, affixes),
-                     static_cast<int>(input.size() + 1)});
+                     static_cast<int>(input.size() + 1), candidate.value,
+                     (candidate.attributes & converter::Attribute::TYPING_CORRECTION) != 0});
   }
-  return {"s" + std::to_string(index), std::move(preceding),
-          std::move(following),
-          std::string(segment.key().data(), segment.key().size()),
-          std::move(input)};
+  ai_ranker::BatchSegmentInput result{
+      "s" + std::to_string(index), std::move(preceding), std::move(following),
+      std::string(segment.key()), std::move(input)};
+  if (segments.conversion_segments_size() <= 24) {
+    result.document_preceding_text = document_prefix;
+    result.document_following_text = document_suffix;
+    for (const auto& item : segments.conversion_segments()) {
+      result.composition_readings.emplace_back(item.key());
+    }
+  }
+  if (composer != nullptr) {
+    result.raw_ascii = RawAsciiForSegment(segments, index, *composer);
+  }
+  return result;
 }
 
 std::vector<ai_ranker::BatchSegmentInput> BuildPrefetchBatch(
@@ -852,6 +883,12 @@ bool ApplyWinner(converter::Segment* segment,
                         &winner_index) || winner_index == 0) {
     return false;
   }
+  if ((segment->candidate(winner_index).attributes &
+       converter::Attribute::TYPING_CORRECTION) &&
+      (!fumiori::GetInputSettings().typo_auto_commit_live ||
+       result.confidence < 0.9)) {
+    return false;
+  }
   segment->move_candidate(static_cast<int>(winner_index), 0);
   MarkRerankedCandidate(segment->mutable_candidate(0));
   return true;
@@ -919,7 +956,24 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
 
   // Immediately inject any user-registered words from Fumiori's local user
   // dictionary so newly added entries work in 0 ms without restarting Mozc.
-  const bool user_dict_applied = ApplyLocalUserDictionary(segments);
+  bool user_dict_applied = ApplyLocalUserDictionary(segments);
+  const auto flags = fumiori::GetInputSettings();
+  if (dictionary_ != nullptr && flags.typo_correction && !segments->resized() &&
+      request.request_type() == ConversionRequest::CONVERSION &&
+      request.composer().GetInputMode() == transliteration::HIRAGANA &&
+      request.composer().GetCursor() == request.composer().GetLength()) {
+    const size_t count = segments->conversion_segments_size();
+    // A live keystroke can only change the tail. On Space the rest of the
+    // composition is also eligible for correction candidates.
+    const size_t from = request.options().used_in_predictor_realtime_conversion
+                            ? count - 1 : 0;
+    for (size_t index = from; index < count; ++index) {
+      auto* segment = segments->mutable_conversion_segment(index);
+      const std::string raw = RawAsciiForSegment(*segments, index, request.composer());
+      user_dict_applied |= fumiori::AddJapaneseTypingCorrections(
+          raw, segment->key(), *dictionary_, flags.typo_auto_commit_live, segment);
+    }
+  }
 
   if (request.options().used_in_predictor_realtime_conversion &&
       request.options().skip_slow_rewriters) {
@@ -956,7 +1010,7 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
       }
       live_batch.push_back(
           BuildBatchSegmentInput(*segments, index, live_preceding,
-                                 live_following));
+                                 live_following, &request.composer()));
       live_indices.push_back(index);
     }
     if (live_batch.empty()) return user_dict_applied;
@@ -973,6 +1027,8 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
     for (const auto& item : live_batch) {
       live_key.push_back('\x1e');
       live_key.append(item.reading);
+      live_key.push_back('\x1f');
+      live_key.append(item.raw_ascii);
       for (const auto& cand : item.candidates) {
         live_key.push_back('\x1d');
         live_key.append(cand.value);
@@ -1095,7 +1151,7 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
         SelectDistinctCandidateSurfaces(*segment);
     if (selected_indices.size() < 2) continue;
     batch.push_back(BuildBatchSegmentInput(*segments, index, preceding_text,
-                                           trailing_text));
+                                           trailing_text, &request.composer()));
     batch_segment_indices.push_back(index);
   }
 

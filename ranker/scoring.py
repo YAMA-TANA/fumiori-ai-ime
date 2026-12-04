@@ -1041,3 +1041,12 @@ def seamless_english_adjustment(
         if any("A" <= ch <= "Z" for ch in str(reading)):
             return 2.4
     return 0.0
+
+
+def english_continuation(raw_ascii: str, preceding_text: str, candidate: str) -> bool:
+    """Recognize an existing ASCII candidate after a committed English run."""
+    return bool(
+        re.fullmatch(r"[A-Za-z]{1,30}", raw_ascii)
+        and raw_ascii.casefold() == candidate.casefold()
+        and re.search(r"(?:^|(?<=[^\w]))[A-Za-z]{2,30} $", preceding_text)
+    )
