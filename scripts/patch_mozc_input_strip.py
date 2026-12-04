@@ -371,6 +371,24 @@ TEST_F(FumioriInputFeatureTest, InputStripUsesActualLiveConversionAndSetting) {
   EXPECT_FALSE(command.output().preedit().has_input_strip());
 }
 
+TEST_F(FumioriInputFeatureTest, IncognitoStillShowsTheCurrentCompositionStrip) {
+  Session session(*mock_data_engine_);
+  auto config = std::make_shared<mozc::config::Config>();
+  config->set_incognito_mode(true);
+  config->set_use_realtime_conversion(true);
+  config->set_use_dictionary_suggest(true);
+  session.SetConfig(config);
+  InitSessionToPrecomposition(&session);
+  commands::Command command;
+  InsertCharacterChars("kan", &session, &command);
+  ASSERT_TRUE(command.output().preedit().has_input_strip());
+  const auto& strip = command.output().preedit().input_strip();
+  EXPECT_EQ(strip.reading(), "か");
+  EXPECT_EQ(strip.pending_romaji(), "n");
+  ASSERT_TRUE(SendKey("Enter", &session, &command));
+  EXPECT_FALSE(command.output().preedit().has_input_strip());
+}
+
 TEST_F(FumioriInputFeatureTest, InputStripKeepsUnfinishedNAndTracksTheCursor) {
   Session session(*mock_data_engine_);
   InitSessionToPrecomposition(&session);
@@ -428,7 +446,7 @@ def patch_checkout(checkout):
          "  preedit->Clear();"),
         ("  output::FillPreedit(composer, preedit);\n}\n\nvoid EngineConverter::FillOutput",
          "  output::FillPreedit(composer, preedit);\n"
-         "  if (!config_->incognito_mode()) FillInputStrip(composer, nullptr, preedit);\n"
+         "  FillInputStrip(composer, nullptr, preedit);\n"
          "}\n\nvoid EngineConverter::FillOutput"),
         ("      output::FillPreedit(composer, output->mutable_preedit());\n"
          "    }\n  }\n\n  MaybeFillConfig",
@@ -445,7 +463,7 @@ def patch_checkout(checkout):
          "        const auto& candidate = segments_.conversion_segment(0).candidate(live_index);\n"
          "        auto* preedit = output->mutable_preedit();\n"
          "        FillLiveConversionPreedit(candidate, composer, preedit);\n"
-         "        if (!config_->incognito_mode()) FillInputStrip(composer, &candidate, preedit);\n"
+         "        FillInputStrip(composer, &candidate, preedit);\n"
          "      } else {\n"
          "        FillPreedit(composer, output->mutable_preedit());\n"
          "      }"),

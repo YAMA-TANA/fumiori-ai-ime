@@ -71,6 +71,39 @@ TEST_F(EngineConverterTest, LiveCorrectionSelectsAnAmbiguousInteriorSegment) {
   EXPECT_EQ(output.preedit().segment(3).annotation(),
             commands::Preedit::Segment::HIGHLIGHT);
 }
+
+TEST_F(EngineConverterTest, LiveCorrectionFocusesTheMiddleInIncognito) {
+  const char* previous = std::getenv("YAMATANA_LIVE_CONVERSION");
+  const std::string saved = previous ? previous : "";
+  _putenv_s("YAMATANA_LIVE_CONVERSION", "1");
+  config_->set_incognito_mode(true);
+  composer_->InsertCharacterPreedit("あいうえお");
+  Segments live;
+  SetAiueo(&live);
+  auto mock_converter = std::make_shared<MockConverter>();
+  EngineConverter converter(mock_converter, request_, config_);
+  SetState(EngineConverterInterface::SUGGESTION, &converter);
+  SetSegments(live, &converter);
+
+  Segments converted;
+  for (const auto* word : {"あい", "う", "えお"}) {
+    auto* segment = converted.add_segment();
+    segment->set_key(word);
+    segment->add_candidate()->value = word;
+  }
+  FillT13Ns(&converted, composer_.get());
+  EXPECT_CALL(*mock_converter, StartConversion(_, _))
+      .WillOnce(DoAll(SetArgPointee<1>(converted), Return(true)));
+  const bool ok = converter.Convert(*composer_);
+  _putenv_s("YAMATANA_LIVE_CONVERSION", saved.c_str());
+  ASSERT_TRUE(ok);
+  commands::Output output;
+  converter.FillOutput(*composer_, &output);
+  EXPECT_EQ(GetSegmentIndex(converter), 1);
+  EXPECT_EQ(output.preedit().cursor(), 2);
+  EXPECT_EQ(output.preedit().segment(1).annotation(),
+            commands::Preedit::Segment::HIGHLIGHT);
+}
 #endif
 
 """
@@ -104,7 +137,6 @@ def patch_checkout(checkout):
          SELECT_FOCUS + "// Calculate cursor offset for committed text."),
         ("  options.enable_user_history_for_conversion = preferences.use_history;",
          "  const bool correcting_live_input = CheckState(SUGGESTION) &&\n"
-         "      !config_->incognito_mode() &&\n"
          "      composer.GetInputFieldType() == commands::Context::NORMAL &&\n"
          "      IsLiveConversionSettingEnabled() &&\n"
          "      FindLiveConversionCandidateIndex(segments_, composer) >= 0;\n"
