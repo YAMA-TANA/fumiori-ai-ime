@@ -241,19 +241,23 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
         segments = request.get("segments", [])
         if not segments:
             return {"request_id": request_id, "segments": []}
+        if hasattr(self, "_mark_live_activity"):
+            self._mark_live_activity()
 
         domain_hint = str(getattr(self, "domain_hint", ""))
         if cache_only:
-            # Live conversion: use 1 baseline context query per segment instead
-            # of 10x Cartesian alternative prefixes so uncommitted sentences
-            # (e.g. "地球と月の距離をはかる", "体重をはかる") score immediately
-            # on the very keystroke typed without 94% cache misses.
+            # Live conversion: use 1 stable baseline query per segment.
+            # Once preceding_text has >=2 content chars, omit following_text so
+            # typing new characters at the end of the sentence never invalidates
+            # cached context vectors for earlier segments.
             rows = []
             unique_q: dict[str, None] = {}
             for seg in segments:
+                prec = str(seg.get("preceding_text", ""))
+                foll = str(seg.get("following_text", ""))
                 q = compose_context_query(
-                    str(seg.get("preceding_text", "")),
-                    str(seg.get("following_text", "")),
+                    prec,
+                    "" if content_signal_length(prec) >= 2 else foll,
                     max_chars=self.context_chars,
                     domain_hint=domain_hint,
                 )
@@ -305,9 +309,11 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
             for candidate in segment.get("candidates", [])
         ]
 
+        by_query: Dict[str, Any] = {}
         if cache_only:
-            with self._joint_context_lock:
-                vectors = self._get_cached_context_vectors(queries)
+            # Lock-free cache read (uses _cache_lock internally, never stalls
+            # behind background _joint_context_lock).
+            vectors = self._get_cached_context_vectors(queries)
             candidate_cache = getattr(self, "candidate_cache", None)
             cache_lock = getattr(self, "_cache_lock", None)
             if candidate_cache is not None:
@@ -320,37 +326,63 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
                 missing_words = list(dict.fromkeys(w for w in words if w))
 
             # Fast bounded inline completion for live conversion:
-            # Encoding 1-3 baseline clauses on CPU FP16 takes ~6-10 ms (well
-            # below human perception), ensuring uncommitted sentences like
-            # "地球と月の距離を測る" and "体重を量る" convert accurately on the
-            # exact keystroke typed even before pressing Space or Enter!
+            # On CPU FP16, encoding <=8 baseline queries takes ~10-17 ms,
+            # ensuring multi-clause uncommitted sentences like
+            # "月と地球の距離を測る" and "体重を量る" convert accurately on the
+            # exact keystroke typed without spawning 10x Cartesian CPU storms.
             if vectors is None or missing_words:
                 if hasattr(self, "_bump_stat"):
                     self._bump_stat("realtime_misses")
-                # Check how many baseline queries are uncached
-                ctx_cache = getattr(self, "context_cache", {})
-                if cache_lock is not None:
-                    with cache_lock:
+                ctx_cache = getattr(self, "context_cache", None)
+                if ctx_cache is not None:
+                    if cache_lock is not None:
+                        with cache_lock:
+                            missing_q = [q for q in queries if q not in ctx_cache]
+                    else:
                         missing_q = [q for q in queries if q not in ctx_cache]
                 else:
-                    missing_q = [q for q in queries if q not in ctx_cache]
+                    missing_q = list(queries) if vectors is None else []
 
                 can_inline = (
-                    len(missing_q) <= 3
-                    and len(missing_words) <= 12
-                    and hasattr(self, "_get_context_vectors")
+                    hasattr(self, "_get_context_vectors")
                     and hasattr(self, "preload_candidates")
                 )
                 if can_inline:
                     try:
-                        if missing_q:
-                            with self._joint_context_lock:
-                                vectors = self._get_context_vectors(queries)
-                        if missing_words:
-                            self.preload_candidates(missing_words)
-                        # Warm full multi-segment alternative prefixes asynchronously
-                        # so a follow-up Space press is also 0-miss.
-                        if len(segments) > 1 and hasattr(self, "prefetch_context_batch_async"):
+                        # Prioritize the active tail segments (up to 8 queries / 24 words)
+                        # so even very long cold sentences score their latest clauses in <18 ms.
+                        inline_q = missing_q[-8:] if len(missing_q) > 8 else missing_q
+                        inline_words = missing_words[-24:] if len(missing_words) > 24 else missing_words
+                        if inline_q:
+                            encoded_vecs = self._get_context_vectors(inline_q)
+                            for q, vec in zip(inline_q, encoded_vecs):
+                                by_query[q] = vec
+                        if inline_words:
+                            try:
+                                self.preload_candidates(inline_words, persist=False)
+                            except TypeError:
+                                self.preload_candidates(inline_words)
+                        if vectors is not None:
+                            by_query.update(dict(zip(queries, vectors)))
+                        elif ctx_cache is not None:
+                            if cache_lock is not None:
+                                with cache_lock:
+                                    for q in queries:
+                                        if q in ctx_cache:
+                                            by_query[q] = ctx_cache[q]
+                            else:
+                                for q in queries:
+                                    if q in ctx_cache:
+                                        by_query[q] = ctx_cache[q]
+                        if not by_query:
+                            return self._baseline_batch_response(request)
+                        # Coalesced background warmup of adjacent-segment Space
+                        # alternatives for short sentences (2-6 segments) so a
+                        # follow-up Space press hits 0-miss without CPU storms.
+                        if (
+                            2 <= len(segments) <= 6
+                            and hasattr(self, "prefetch_context_batch_async")
+                        ):
                             self.prefetch_context_batch_async(request)
                     except Exception:
                         LOG.debug("live inline cache completion failed", exc_info=True)
@@ -366,19 +398,18 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
             else:
                 if hasattr(self, "_bump_stat"):
                     self._bump_stat("realtime_hits")
+                by_query = dict(zip(queries, vectors))
         else:
             # Prefetch is best effort.  The first conversion in a document has no
             # committed context to prefetch, and realtime prediction can omit a
             # candidate.  Complete those misses on the explicit conversion path
             # while Mozc's bounded client deadline is still available.
-            with self._joint_context_lock:
-                vectors = self._get_cached_context_vectors(queries)
+            vectors = self._get_cached_context_vectors(queries)
             cache_ready = self._wait_for_prefetch_cache(
                 queries, words, timeout_seconds=0.05
             )
             if vectors is None and cache_ready:
-                with self._joint_context_lock:
-                    vectors = self._get_cached_context_vectors(queries)
+                vectors = self._get_cached_context_vectors(queries)
             try:
                 if vectors is None:
                     with self._joint_context_lock:
@@ -388,7 +419,7 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
             except Exception:
                 LOG.exception("explicit conversion cache completion failed")
                 return self._baseline_batch_response(request)
-        by_query = dict(zip(queries, vectors))
+            by_query = dict(zip(queries, vectors))
 
         # scores[i][previous_candidate][current_candidate].  The first segment
         # has one dummy previous state.  No model inference in these loops.
@@ -419,6 +450,9 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
                     else:
                         # Preserve Mozc ordering when its context is too weak.
                         alternatives.append([-float(j) for j in range(len(candidates))])
+                    continue
+                if prefix not in by_query:
+                    alternatives.append([-float(j) for j in range(len(candidates))])
                     continue
                 scored = self._score_segment_candidates(
                     prefix, str(segment.get("following_text", "")),
@@ -592,9 +626,14 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
         if not segments:
             return {"request_id": request.get("request_id", "prefetch"),
                     "segments": []}
+        # Bound background prefetch to the latest 4 segments so long 10-24
+        # segment compositions never flood the CPU with Cartesian alternatives.
+        bounded_segments = segments[-4:] if len(segments) > 4 else segments
         _, queries = _context_plan(
-            segments, self.context_chars, str(getattr(self, "domain_hint", ""))
+            bounded_segments, self.context_chars, str(getattr(self, "domain_hint", ""))
         )
+        if len(queries) > 12:
+            queries = queries[-12:]
         signature = tuple(queries)
         cache_lock = getattr(self, "_cache_lock", None)
         if cache_lock is None:

@@ -12,7 +12,7 @@ from typing import Any, Mapping, Optional
 # User-facing name for the GMO-targeted Fumiori build.  Keep the executable,
 # registry, and data-directory identifiers below stable for upgrade support.
 PRODUCT_NAME = "Fumiori AI IME"
-PRODUCT_VERSION = "2.3.2-beta"
+PRODUCT_VERSION = "2.3.3-beta"
 SETTINGS_SCHEMA = 1
 LEGACY_AUTOSTART_VALUE_NAME = "Yamatana-AI-IME"
 WINDOWS_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
