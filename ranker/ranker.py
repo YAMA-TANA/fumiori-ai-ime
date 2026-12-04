@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from copy import deepcopy
 import json
 import logging
 import math
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
@@ -134,6 +135,10 @@ class RuntimeStatus:
 
     def __init__(self, path: Optional[str], backend: str, model: str, pipe: str):
         self.path = Path(path) if path else None
+        self._lock = threading.Lock()
+        self._last_flush = 0.0
+        self._flush_interval_s = 1.0
+        self._latencies: deque[float] = deque(maxlen=100)
         self.data = {
             "schema": 1,
             "state": "loading",
@@ -153,16 +158,34 @@ class RuntimeStatus:
             "last_segment_count": None,
             "last_request_at": None,
             "last_latency_ms": None,
+            "ipc_p50_ms": None,
+            "ipc_p95_ms": None,
+            "cache_stats": None,
         }
 
-    def write(self, **updates: Any) -> None:
+    def record_latency(self, latency_ms: float) -> tuple[float, float]:
+        with self._lock:
+            self._latencies.append(float(latency_ms))
+            ordered = sorted(self._latencies)
+            n = len(ordered)
+            p50 = ordered[n // 2]
+            p95 = ordered[min(n - 1, int(n * 0.95))]
+            return round(p50, 3), round(p95, 3)
+
+    def write(self, *, force: bool = True, **updates: Any) -> None:
         if self.path is None:
             return
-        try:
+        with self._lock:
             self.data.update(updates)
+            now = time.monotonic()
+            if not force and (now - self._last_flush) < self._flush_interval_s:
+                return
+            self._last_flush = now
+            snapshot = dict(self.data)
+        try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temp = self.path.with_suffix(self.path.suffix + f".{os.getpid()}.tmp")
-            temp.write_text(json.dumps(self.data, ensure_ascii=False), encoding="utf-8")
+            temp.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
             os.replace(temp, self.path)
         except OSError as exc:
             # Diagnostics must never break the IME conversion path.
@@ -336,6 +359,11 @@ class ResponseCache:
         self.max_entries = max(1, int(max_entries))
         self.ttl_seconds = max(0.0, float(ttl_seconds))
         self._entries: OrderedDict[str, tuple[float, Dict[str, Any]]] = OrderedDict()
+        self._lock = threading.RLock()
+
+    def clear_cache(self) -> None:
+        with self._lock:
+            self._entries.clear()
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._delegate, name)
@@ -351,24 +379,26 @@ class ResponseCache:
     def _get_or_compute(self, request: Dict[str, Any], compute: Any) -> Dict[str, Any]:
         key = self._key(request)
         now = time.perf_counter()
-        entry = self._entries.get(key)
-        if entry is not None:
-            stored_at, response = entry
-            if now - stored_at <= self.ttl_seconds:
-                self._entries.move_to_end(key)
-                cached = deepcopy(response)
-                cached["request_id"] = request["request_id"]
-                return cached
-            self._entries.pop(key, None)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                stored_at, response = entry
+                if now - stored_at <= self.ttl_seconds:
+                    self._entries.move_to_end(key)
+                    cached = deepcopy(response)
+                    cached["request_id"] = request["request_id"]
+                    return cached
+                self._entries.pop(key, None)
 
         response = compute(request)
         if getattr(response, "cacheable", True) is False:
             return response
         if response is not None:
-            self._entries[key] = (time.perf_counter(), deepcopy(response))
-            self._entries.move_to_end(key)
-            while len(self._entries) > self.max_entries:
-                self._entries.popitem(last=False)
+            with self._lock:
+                self._entries[key] = (time.perf_counter(), deepcopy(response))
+                self._entries.move_to_end(key)
+                while len(self._entries) > self.max_entries:
+                    self._entries.popitem(last=False)
         return response
 
     def rank(self, request: Dict[str, Any]) -> Dict[str, Any]:
@@ -382,6 +412,40 @@ class ResponseCache:
         else:
             compute = lambda value: _compact_batch_fallback(value, self._delegate)
         return self._get_or_compute(normalized, compute)
+
+    def rank_realtime_batch(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        normalized = validate_batch_request(request)
+        if hasattr(self._delegate, "rank_realtime_batch"):
+            return self._delegate.rank_realtime_batch(normalized)
+        return {
+            "request_id": normalized["request_id"],
+            "segments": [
+                {
+                    "id": segment["id"],
+                    "winner_id": segment["candidates"][0]["id"],
+                    "confidence": 0.5,
+                }
+                for segment in normalized["segments"]
+            ],
+        }
+
+    def record_feedback_batch(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        normalized = validate_batch_request(request)
+        # Human feedback invalidates cached AI responses immediately.
+        self.clear_cache()
+        if hasattr(self._delegate, "record_feedback_batch"):
+            return self._delegate.record_feedback_batch(normalized)
+        return {
+            "request_id": normalized["request_id"],
+            "segments": [
+                {
+                    "id": segment["id"],
+                    "winner_id": segment["candidates"][0]["id"],
+                    "confidence": 0.0,
+                }
+                for segment in normalized["segments"]
+            ],
+        }
 
 
 def summarize_batch_reorder(
@@ -405,10 +469,71 @@ def process_line(line: bytes, ranker: Any) -> Optional[bytes]:
         if len(line) > MAX_LINE_BYTES:
             raise ProtocolError("JSON line is too large")
         request = loads_strict(line.decode("utf-8"))
+        if isinstance(request, dict) and "command" in request:
+            cmd = str(request.get("command", ""))
+            req_id = str(request.get("request_id", "cmd"))
+            if cmd == "sync_user_dictionary":
+                if hasattr(ranker, "clear_cache"):
+                    ranker.clear_cache()
+                entries_count = 0
+                if hasattr(ranker, "reload_user_dictionary"):
+                    entries_count = int(ranker.reload_user_dictionary(warm_embeddings=True))
+                payload = {"request_id": req_id, "ok": True, "entries": entries_count}
+                return (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            if cmd == "reload_settings":
+                if hasattr(ranker, "clear_cache"):
+                    ranker.clear_cache()
+                latest = load_settings()
+                if hasattr(ranker, "set_custom_instruction"):
+                    ranker.set_custom_instruction(
+                        latest.get("custom_instruction", ""),
+                        document_domain=latest.get("document_domain", "general"),
+                    )
+                if hasattr(ranker, "modeless_halfwidth"):
+                    ranker.modeless_halfwidth = bool(latest.get("modeless_halfwidth", True))
+                if hasattr(ranker, "seamless_english"):
+                    ranker.seamless_english = bool(latest.get("seamless_english", True))
+                payload = {"request_id": req_id, "ok": True}
+                return (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            if cmd == "stats":
+                stats = ranker.cache_stats() if hasattr(ranker, "cache_stats") else {}
+                payload = {"request_id": req_id, "ok": True, "stats": stats}
+                return (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            raise ProtocolError(f"unknown control command: {cmd}")
         if isinstance(request, dict) and "segments" in request:
             req_val = validate_batch_request(request)
             trigger = req_val["inference_trigger"]
-            if trigger in {"prefetch", "context_prefetch", "candidate_prefetch"}:
+            if trigger == "feedback":
+                if hasattr(ranker, "record_feedback_batch"):
+                    response = ranker.record_feedback_batch(req_val)
+                else:
+                    response = {
+                        "request_id": req_val["request_id"],
+                        "segments": [
+                            {
+                                "id": segment["id"],
+                                "winner_id": segment["candidates"][0]["id"],
+                                "confidence": 0.0,
+                            }
+                            for segment in req_val["segments"]
+                        ],
+                    }
+            elif trigger == "realtime":
+                if hasattr(ranker, "rank_realtime_batch"):
+                    response = ranker.rank_realtime_batch(req_val)
+                else:
+                    response = {
+                        "request_id": req_val["request_id"],
+                        "segments": [
+                            {
+                                "id": segment["id"],
+                                "winner_id": segment["candidates"][0]["id"],
+                                "confidence": 0.5,
+                            }
+                            for segment in req_val["segments"]
+                        ],
+                    }
+            elif trigger in {"prefetch", "context_prefetch", "candidate_prefetch"}:
                 queued = False
                 if trigger == "context_prefetch" and hasattr(
                     ranker, "prefetch_context_batch_async"
@@ -569,15 +694,154 @@ def _windows_pipe_server(pipe_name: str, ranker: Any, show_ui: bool = True,
     indicator = LoadingIndicator(text="AI変換中…", enabled=show_ui)
     indicator.start()
 
-    LOG.info("listening on %s (loading_ui=%s)", pipe_name, show_ui)
+    LOG.info("listening on %s (loading_ui=%s, keep_alive=True, max_instances=8)", pipe_name, show_ui)
     if runtime_status is not None:
-        runtime_status.write(state="on", pipe=pipe_name, ready_at=time.time())
+        runtime_status.write(force=True, state="on", pipe=pipe_name, ready_at=time.time())
+
+    def _serve_client(handle: int) -> None:
+        buf = ctypes.create_string_buffer(16384)
+        read = ctypes.c_uint32()
+        written = ctypes.c_uint32()
+        pending = bytearray()
+        try:
+            while True:
+                while b"\n" not in pending:
+                    if len(pending) >= MAX_LINE_BYTES:
+                        return
+                    ok = k32.ReadFile(handle, buf, len(buf), ctypes.byref(read), None)
+                    if not ok or read.value == 0:
+                        return
+                    pending.extend(buf.raw[: read.value])
+                newline = pending.find(b"\n")
+                raw_line = bytes(pending[: newline + 1])
+                del pending[: newline + 1]
+                if not raw_line.strip():
+                    continue
+
+                request_id = ""
+                observed: Dict[str, Any] = {}
+                try:
+                    observed = loads_strict(raw_line[:-1].decode("utf-8"))
+                    if isinstance(observed, dict):
+                        request_id = str(observed.get("request_id", ""))
+                except Exception:
+                    observed = {}
+
+                trigger = observed.get("inference_trigger") if isinstance(observed, dict) else None
+                is_explicit = trigger == "explicit"
+
+                started = time.perf_counter()
+                if is_explicit and show_ui:
+                    with indicator.active():
+                        output = process_line(raw_line, ranker)
+                else:
+                    output = process_line(raw_line, ranker)
+                if output is None:
+                    continue
+
+                if not k32.WriteFile(handle, output, len(output), ctypes.byref(written), None):
+                    return
+                latency_ms = (time.perf_counter() - started) * 1000.0
+                if is_explicit:
+                    LOG.info("ranked pipe request in %.3f ms", latency_ms)
+
+                if runtime_status is not None:
+                    p50, p95 = runtime_status.record_latency(latency_ms)
+                    is_ime = request_id.startswith("mozc-") and is_explicit
+                    updates: Dict[str, Any] = dict(
+                        requests=int(runtime_status.data["requests"]) + 1,
+                        ime_requests=(
+                            int(runtime_status.data["ime_requests"]) + 1
+                            if is_ime
+                            else int(runtime_status.data["ime_requests"])
+                        ),
+                        last_request_at=time.time(),
+                        last_latency_ms=round(latency_ms, 3),
+                        ipc_p50_ms=p50,
+                        ipc_p95_ms=p95,
+                        last_source=(
+                            "mozc" if is_ime else
+                            "realtime" if trigger == "realtime" else
+                            "prefetch" if request_id.startswith("mozc-") else
+                            "control" if isinstance(observed, dict) and "command" in observed else
+                            "probe"
+                        ),
+                    )
+                    if hasattr(ranker, "cache_stats"):
+                        try:
+                            updates["cache_stats"] = ranker.cache_stats()
+                        except Exception:
+                            pass
+                    if is_ime:
+                        response = loads_strict(output.decode("utf-8"))
+                        if isinstance(observed.get("segments"), list):
+                            changed_count, promoted_count = summarize_batch_reorder(
+                                observed, response
+                            )
+                            updates.update(
+                                ime_reordered_requests=(
+                                    int(runtime_status.data["ime_reordered_requests"])
+                                    + (1 if changed_count else 0)
+                                ),
+                                ime_top_changed_requests=(
+                                    int(runtime_status.data["ime_top_changed_requests"])
+                                    + promoted_count
+                                ),
+                                last_ime_order_changed=bool(changed_count),
+                                last_promoted_from_rank=None,
+                                last_context_chars=sum(
+                                    len(str(item.get("preceding_text", "")))
+                                    for item in observed["segments"]
+                                ),
+                                last_read_chars=sum(
+                                    len(str(item.get("read", "")))
+                                    for item in observed["segments"]
+                                ),
+                                last_candidate_count=sum(
+                                    len(item.get("candidates", []))
+                                    for item in observed["segments"]
+                                ),
+                                last_segment_count=len(observed["segments"]),
+                            )
+                            LOG.info(
+                                "IME batch reorder changed_segments=%s promoted_segments=%s segments=%s",
+                                changed_count, promoted_count,
+                                len(observed["segments"]),
+                            )
+                        else:
+                            changed, promoted_from = summarize_reorder(observed, response)
+                            updates.update(
+                                ime_reordered_requests=(
+                                    int(runtime_status.data["ime_reordered_requests"])
+                                    + (1 if changed else 0)
+                                ),
+                                ime_top_changed_requests=(
+                                    int(runtime_status.data["ime_top_changed_requests"])
+                                    + (1 if promoted_from > 1 else 0)
+                                ),
+                                last_ime_order_changed=changed,
+                                last_promoted_from_rank=promoted_from,
+                                last_context_chars=len(str(observed.get("preceding_text", ""))),
+                                last_read_chars=len(str(observed.get("read", ""))),
+                                last_candidate_count=len(observed.get("candidates", [])),
+                                last_segment_count=1,
+                            )
+                            LOG.info(
+                                "IME reorder changed=%s top_from=%s context_chars=%s read_chars=%s",
+                                changed, promoted_from,
+                                updates["last_context_chars"], updates["last_read_chars"],
+                            )
+                    runtime_status.write(force=False, **updates)
+        finally:
+            k32.DisconnectNamedPipe(handle)
+            k32.CloseHandle(handle)
+
     try:
         while True:
             handle = k32.CreateNamedPipeW(
                 pipe_name, PIPE_ACCESS_DUPLEX,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                1, 65536, 65536, 0, ctypes.byref(pipe_security))
+                8, 65536, 65536, 0, ctypes.byref(pipe_security))
             if not handle or handle == INVALID_HANDLE_VALUE:
                 LOG.error("CreateNamedPipeW failed: %s", ctypes.get_last_error())
                 return 2
@@ -586,124 +850,17 @@ def _windows_pipe_server(pipe_name: str, ranker: Any, show_ui: bool = True,
                 LOG.warning("ConnectNamedPipe failed: %s", ctypes.get_last_error())
                 k32.CloseHandle(handle)
                 continue
-            data = bytearray()
-            try:
-                while len(data) < MAX_LINE_BYTES:
-                    buf = ctypes.create_string_buffer(4096)
-                    read = ctypes.c_uint32()
-                    ok = k32.ReadFile(handle, buf, len(buf), ctypes.byref(read), None)
-                    if not ok or read.value == 0:
-                        break
-                    data.extend(buf.raw[:read.value])
-                    if b"\n" in data:
-                        break
-                newline = data.find(b"\n")
-                if newline >= 0:
-                    request_id = ""
-                    observed: Dict[str, Any] = {}
-                    try:
-                        observed = loads_strict(bytes(data[:newline]).decode("utf-8"))
-                        request_id = str(observed.get("request_id", ""))
-                    except Exception:
-                        pass
-                    with indicator.active():
-                        started = time.perf_counter()
-                        output = process_line(bytes(data[: newline + 1]), ranker)
-                    if output is not None:
-                        written = ctypes.c_uint32()
-                        k32.WriteFile(handle, output, len(output), ctypes.byref(written), None)
-                        k32.FlushFileBuffers(handle)
-                        LOG.info("ranked pipe request in %.3f ms",
-                                 (time.perf_counter() - started) * 1000.0)
-                        if runtime_status is not None:
-                            latency_ms = (time.perf_counter() - started) * 1000.0
-                            is_ime = (
-                                request_id.startswith("mozc-")
-                                and observed.get("inference_trigger") == "explicit"
-                            )
-                            updates: Dict[str, Any] = dict(
-                                requests=int(runtime_status.data["requests"]) + 1,
-                                ime_requests=(
-                                    int(runtime_status.data["ime_requests"]) + 1
-                                    if is_ime
-                                    else int(runtime_status.data["ime_requests"])
-                                ),
-                                last_request_at=time.time(),
-                                last_latency_ms=round(latency_ms, 3),
-                                last_source=(
-                                    "mozc" if is_ime else
-                                    "prefetch" if request_id.startswith("mozc-")
-                                    else "probe"
-                                ),
-                            )
-                            if is_ime:
-                                response = loads_strict(output.decode("utf-8"))
-                                if isinstance(observed.get("segments"), list):
-                                    changed_count, promoted_count = summarize_batch_reorder(
-                                        observed, response
-                                    )
-                                    updates.update(
-                                        ime_reordered_requests=(
-                                            int(runtime_status.data["ime_reordered_requests"])
-                                            + (1 if changed_count else 0)
-                                        ),
-                                        ime_top_changed_requests=(
-                                            int(runtime_status.data["ime_top_changed_requests"])
-                                            + promoted_count
-                                        ),
-                                        last_ime_order_changed=bool(changed_count),
-                                        last_promoted_from_rank=None,
-                                        last_context_chars=sum(
-                                            len(str(item.get("preceding_text", "")))
-                                            for item in observed["segments"]
-                                        ),
-                                        last_read_chars=sum(
-                                            len(str(item.get("read", "")))
-                                            for item in observed["segments"]
-                                        ),
-                                        last_candidate_count=sum(
-                                            len(item.get("candidates", []))
-                                            for item in observed["segments"]
-                                        ),
-                                        last_segment_count=len(observed["segments"]),
-                                    )
-                                    LOG.info(
-                                        "IME batch reorder changed_segments=%s promoted_segments=%s segments=%s",
-                                        changed_count, promoted_count,
-                                        len(observed["segments"]),
-                                    )
-                                else:
-                                    changed, promoted_from = summarize_reorder(observed, response)
-                                    updates.update(
-                                        ime_reordered_requests=(
-                                            int(runtime_status.data["ime_reordered_requests"])
-                                            + (1 if changed else 0)
-                                        ),
-                                        ime_top_changed_requests=(
-                                            int(runtime_status.data["ime_top_changed_requests"])
-                                            + (1 if promoted_from > 1 else 0)
-                                        ),
-                                        last_ime_order_changed=changed,
-                                        last_promoted_from_rank=promoted_from,
-                                        last_context_chars=len(str(observed.get("preceding_text", ""))),
-                                        last_read_chars=len(str(observed.get("read", ""))),
-                                        last_candidate_count=len(observed.get("candidates", [])),
-                                        last_segment_count=1,
-                                    )
-                                    LOG.info(
-                                        "IME reorder changed=%s top_from=%s context_chars=%s read_chars=%s",
-                                        changed, promoted_from,
-                                        updates["last_context_chars"], updates["last_read_chars"],
-                                    )
-                            runtime_status.write(**updates)
-            finally:
-                k32.DisconnectNamedPipe(handle)
-                k32.CloseHandle(handle)
+            threading.Thread(
+                target=_serve_client,
+                args=(handle,),
+                name="yamatana-pipe-client",
+                daemon=True,
+            ).start()
     finally:
         indicator.stop()
         k32.LocalFree(security_descriptor)
         if runtime_status is not None:
-            runtime_status.write(state="off", stopped_at=time.time())
+            runtime_status.write(force=True, state="off", stopped_at=time.time())
 
 
 def main(argv: Optional[Iterable[str]] = None) -> int:

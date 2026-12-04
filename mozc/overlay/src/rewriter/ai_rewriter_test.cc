@@ -314,18 +314,22 @@ TEST(AiRewriterTest, RealtimeConversionSkipsAiRanker) {
   EXPECT_EQ(segments.segment(0).candidate(1).value, "鼻");
 }
 
-TEST(AiRewriterTest, PredictorRealtimeMarkerPrefetchesCandidatesOnly) {
+TEST(AiRewriterTest, PredictorRealtimeMarkerUsesCacheOnlyRealtimeRanking) {
+  commands::Context context;
+  context.set_preceding_text("彼の顔の");
   ConversionRequest::Options options;
   options.request_type = ConversionRequest::CONVERSION;
   options.skip_slow_rewriters = true;
   options.used_in_predictor_realtime_conversion = true;
-  const ConversionRequest request =
-      ConversionRequestBuilder().SetOptions(std::move(options)).Build();
+  const ConversionRequest request = ConversionRequestBuilder()
+                                        .SetContext(context)
+                                        .SetOptions(std::move(options))
+                                        .Build();
 
   const std::wstring pipe_name =
       L"\\\\.\\pipe\\yamatana_ai_rewriter_prefetch_test";
   FakeRankerServer server(
-      pipe_name, "c0", "\"inference_trigger\":\"candidate_prefetch\"", 1);
+      pipe_name, "c1", "\"inference_trigger\":\"realtime\"", 1);
   ASSERT_TRUE(server.valid());
   AiRewriter rewriter(pipe_name);
   EXPECT_EQ(rewriter.capability(request),
@@ -336,11 +340,92 @@ TEST(AiRewriterTest, PredictorRealtimeMarkerPrefetchesCandidatesOnly) {
   segment->set_key("はな");
   segment->add_candidate()->value = "花";
   segment->add_candidate()->value = "鼻";
+  EXPECT_TRUE(rewriter.Rewrite(request, &segments));
+  EXPECT_EQ(segments.segment(0).candidate(0).value, "鼻");
+  ASSERT_EQ(server.requests().size(), 1);
+}
+
+TEST(AiRewriterTest, ResizedSegmentsPreserveHumanBoundaryAdjustment) {
+  commands::Context context;
+  context.set_preceding_text("彼の顔の");
+  ConversionRequest::Options options;
+  options.request_type = ConversionRequest::CONVERSION;
+  const ConversionRequest request = ConversionRequestBuilder()
+                                        .SetContext(context)
+                                        .SetOptions(std::move(options))
+                                        .Build();
+
+  const std::wstring pipe_name =
+      L"\\\\.\\pipe\\yamatana_ai_rewriter_resized_respect_test";
+  AiRewriter rewriter(pipe_name);
+
+  Segments segments;
+  segments.set_resized(true);
+  Segment* segment = segments.add_segment();
+  segment->set_key("はな");
+  segment->add_candidate()->value = "花";
+  segment->add_candidate()->value = "鼻";
   EXPECT_FALSE(rewriter.Rewrite(request, &segments));
-  for (int attempt = 0; attempt < 10 && server.requests().empty(); ++attempt) {
+  EXPECT_EQ(segments.segment(0).candidate(0).value, "花");
+}
+
+TEST(AiRewriterTest, FixedBoundarySegmentIsNotOverwrittenByAi) {
+  commands::Context context;
+  context.set_preceding_text("彼の顔の");
+  ConversionRequest::Options options;
+  options.request_type = ConversionRequest::CONVERSION;
+  const ConversionRequest request = ConversionRequestBuilder()
+                                        .SetContext(context)
+                                        .SetOptions(std::move(options))
+                                        .Build();
+
+  const std::wstring pipe_name =
+      L"\\\\.\\pipe\\yamatana_ai_rewriter_fixed_boundary_test";
+  AiRewriter rewriter(pipe_name);
+
+  Segments segments;
+  Segment* segment = segments.add_segment();
+  segment->set_segment_type(Segment::FIXED_BOUNDARY);
+  segment->set_key("はな");
+  segment->add_candidate()->value = "花";
+  segment->add_candidate()->value = "鼻";
+  EXPECT_FALSE(rewriter.Rewrite(request, &segments));
+  EXPECT_EQ(segments.segment(0).candidate(0).value, "花");
+}
+
+TEST(AiRewriterTest, FinishReportsHumanCorrectionWhenAiCandidateOverridden) {
+  commands::Context context;
+  context.set_preceding_text("彼の顔の");
+  ConversionRequest::Options options;
+  options.request_type = ConversionRequest::CONVERSION;
+  const ConversionRequest request = ConversionRequestBuilder()
+                                        .SetContext(context)
+                                        .SetOptions(std::move(options))
+                                        .Build();
+
+  const std::wstring pipe_name =
+      L"\\\\.\\pipe\\yamatana_ai_rewriter_feedback_test";
+  FakeRankerServer server(pipe_name, "c0", "", 2);
+  ASSERT_TRUE(server.valid());
+  AiRewriter rewriter(pipe_name);
+
+  Segments segments;
+  Segment* segment = segments.add_segment();
+  segment->set_key("はな");
+  segment->add_candidate()->value = "花";
+  converter::Candidate* rejected = segment->add_candidate();
+  rejected->value = "鼻";
+  rejected->attributes |= converter::Attribute::RERANKED;
+
+  rewriter.Finish(request, segments);
+  for (int attempt = 0; attempt < 20 && server.requests().size() < 2; ++attempt) {
     Sleep(1);
   }
-  ASSERT_EQ(server.requests().size(), 1);
+  ASSERT_EQ(server.requests().size(), 2);
+  EXPECT_NE(server.requests()[0].find("\"inference_trigger\":\"feedback\""),
+            std::string::npos);
+  EXPECT_NE(server.requests()[1].find("\"inference_trigger\":\"context_prefetch\""),
+            std::string::npos);
 }
 
 TEST(AiRewriterTest, PrefetchClientWritesToPipe) {

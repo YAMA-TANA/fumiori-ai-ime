@@ -7,6 +7,7 @@ and resident in-memory candidate vector cache.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import logging
 import json
 import hashlib
@@ -28,8 +29,33 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from product_settings import load_settings, normalize_settings, product_data_dir
-from ranker.scoring import contextual_candidate_bonus, reading_identity_penalty
+from ranker.custom_rules import (
+    CustomInstructionProfile,
+    match_custom_rule,
+    parse_custom_instruction_profile,
+    parse_custom_instruction_rules,
+    score_custom_instruction_profile,
+)
+from ranker.scoring import (
+    contextual_candidate_bonus,
+    idiom_numeral_corruption_penalty,
+    is_likely_loanword_katakana,
+    katakana_passthrough_penalty,
+    loanword_context_adjustment,
+    modeless_width_adjustment,
+    orthographic_style_bonus,
+    rank_prior_penalty,
+    reading_identity_penalty,
+    seamless_english_adjustment,
+    should_block_katakana_demotion,
+    should_protect_hiragana_mozc_top,
+)
 from ranker.persistent_embedding_store import PersistentEmbeddingStore
+from ranker.user_dictionary import (
+    build_reading_lookup,
+    load_user_dictionary,
+    normalize_reading,
+)
 
 LOG = logging.getLogger("yamatana_ai_ime.onnx_dual_encoder")
 
@@ -75,9 +101,74 @@ def select_safe_local_context(preceding_text: str, max_chars: int = 36) -> str:
     return text
 
 
+def select_safe_following_context(following_text: str, max_chars: int = 18) -> str:
+    """Keep the leading clause after the conversion point up to sentence end."""
+    if not following_text or max_chars <= 0:
+        return ""
+    text = str(following_text).strip()
+    hard_terminators = "\r\n。！？!?"
+    first_hard = min(
+        (pos for ch in hard_terminators if (pos := text.find(ch)) >= 0),
+        default=-1,
+    )
+    if first_hard >= 0:
+        text = text[:first_hard].strip()
+    if len(text) > max_chars:
+        text = text[:max_chars].strip()
+    return text
+
+
 def content_signal_length(text: str) -> int:
     """Calculate meaningful semantic signal length excluding noise and demonstratives."""
     return sum(1 for c in str(text) if c not in _CONTEXT_NOISE_CHARS)
+
+
+def compose_context_query(
+    preceding_text: str,
+    following_text: str = "",
+    *,
+    max_chars: int = 36,
+    domain_hint: str = "",
+) -> str:
+    """Build a bidirectional context query for Dual-Encoder retrieval.
+
+    - When preceding_text has strong signal and following_text is empty or short
+      (<=2 signal chars), keep preceding_text verbatim for 100% prefetch cache hit.
+    - When preceding_text is empty/weak (sentence-start SOV phrases like
+      ``はな + が綺麗に咲いた``), use following_text so the model can disambiguate.
+    - When both preceding and a substantial following clause (>=3 signal chars)
+      exist, combine them in one query so single-pass encoding captures both sides.
+    """
+    safe_pre = select_safe_local_context(preceding_text, max_chars=max_chars)
+    safe_suf = select_safe_following_context(following_text, max_chars=18)
+    pre_sig = content_signal_length(safe_pre)
+    suf_sig = content_signal_length(safe_suf)
+
+    if pre_sig >= 2 and suf_sig >= 3:
+        core = f"{safe_pre} {safe_suf}"
+    elif pre_sig >= 2:
+        core = safe_pre
+    elif suf_sig >= 3:
+        core = safe_suf
+    else:
+        return ""
+
+    hint = str(domain_hint).strip()
+    if hint:
+        return f"{hint} {core}"
+    return core
+
+
+_DOMAIN_CONTEXT_HINTS = {
+    "general": "",
+    "medical": "医療・診療",
+    "legal": "法律・契約",
+    "business": "ビジネス・業務",
+    "software": "IT・開発",
+    "academic": "学術・研究",
+    "creative": "会話・小説",
+    "custom": "",
+}
 
 
 def _runtime_roots() -> list[Path]:
@@ -124,31 +215,60 @@ class OnnxDualEncoderIMEReranker:
         self.context_enabled = bool(self.settings.get("context_enabled", True))
         self.context_chars = int(self.settings.get("context_chars", context_chars))
         self.document_domain = str(self.settings.get("document_domain", "general"))
+        self.custom_instruction = str(self.settings.get("custom_instruction", "")).strip()
+        self.custom_profile = parse_custom_instruction_profile(self.custom_instruction)
+        self.custom_rules = dict(self.custom_profile.replace_rules)
+        self.domain_hint = self._build_domain_hint(self.document_domain, self.custom_profile)
         self.enable_lexical_grounding = bool(self.settings.get("lexical_grounding", True))
+        self.katakana_guard = bool(self.settings.get("katakana_guard", True))
+        self.user_correction_priority = bool(
+            self.settings.get("user_correction_priority", True)
+        )
+        self.modeless_halfwidth = bool(self.settings.get("modeless_halfwidth", True))
+        self.seamless_english = bool(self.settings.get("seamless_english", True))
 
         available = set(ort.get_available_providers())
         requested = str(self.settings.get("compute_mode", "auto"))
         provider_override = list(execution_providers or [])
-        gpu_provider = next(
-            (provider for provider in ("CUDAExecutionProvider", "DmlExecutionProvider")
-             if provider in available),
-            None,
-        )
-        use_gpu = (
-            any(provider in {"DmlExecutionProvider", "CUDAExecutionProvider"}
-                for provider in provider_override)
-            if provider_override
-            else requested in {"auto", "gpu"} and gpu_provider is not None
-        )
+        has_cuda = "CUDAExecutionProvider" in available
+        has_dml = "DmlExecutionProvider" in available
+        # Empirical latency/accuracy policy:
+        # - CUDA FP16 is fast and full accuracy -> always preferred in auto/gpu.
+        # - DirectML incurs ~60ms per single-sentence context forward pass,
+        #   whereas CPU FP16 runs in ~7ms at identical 97.5% accuracy (and avoids
+        #   INT8 quantization regressions).  Therefore "auto" picks CUDA if
+        #   present and otherwise uses CPU FP16; "gpu" explicitly opts into DML.
+        if provider_override:
+            gpu_provider = next(
+                (p for p in provider_override
+                 if p in {"CUDAExecutionProvider", "DmlExecutionProvider"}),
+                None,
+            )
+            use_gpu = gpu_provider is not None
+        elif requested == "gpu":
+            gpu_provider = (
+                "CUDAExecutionProvider" if has_cuda
+                else ("DmlExecutionProvider" if has_dml else None)
+            )
+            use_gpu = gpu_provider is not None
+        elif requested == "auto":
+            gpu_provider = "CUDAExecutionProvider" if has_cuda else None
+            use_gpu = gpu_provider is not None
+        else:
+            gpu_provider = None
+            use_gpu = False
 
+        prefer_int8 = os.environ.get("YAMATANA_PREFER_INT8", "").strip() in {"1", "true", "yes"}
         if model_path is not None:
             resolved_model = Path(model_path)
-        elif use_gpu:
+        elif use_gpu or not prefer_int8:
             resolved_model = _resolve_first((
                 "build/onnx-model-70m-dual-encoder/dual-encoder-70m-fp16.onnx",
                 "models/onnx/dual-encoder-70m-fp16.onnx",
                 "build/onnx-model-70m-dual-encoder/dual-encoder-70m-fp32.onnx",
                 "models/onnx/dual-encoder-70m-fp32.onnx",
+                "build/onnx-model-70m-dual-encoder/dual-encoder-70m-int8.onnx",
+                "models/onnx/dual-encoder-70m-int8.onnx",
             ))
         else:
             resolved_model = _resolve_first((
@@ -200,13 +320,28 @@ class OnnxDualEncoderIMEReranker:
         # The persistent store below is float16 on disk; scoring remains
         # float32 so the dot-product path does not lose precision.
         self.candidate_cache: dict[str, np.ndarray] = {}
-        # Context vectors are keyed by their exact safe context string.  A
-        # changed context therefore cannot reuse a stale vector, while a
-        # batch-size change does not evict an identical prefetched context.
-        self.context_cache: dict[str, np.ndarray] = {}
+        # Bounded LRU cache for context vectors keyed by exact safe context
+        # string.  Never cleared wholesale on minor edits so cursor moves,
+        # backspaces, and multi-segment revisions keep hitting cache.
+        self.max_context_cache = 512
+        self.context_cache: OrderedDict[str, np.ndarray] = OrderedDict()
         self.context_cache_signature: tuple[str, ...] = ()
         self._cache_lock = threading.RLock()
         self._model_lock = threading.Lock()
+        self._stats_lock = threading.Lock()
+        self._cache_stats: dict[str, int] = {
+            "context_hits": 0,
+            "context_misses": 0,
+            "candidate_hits": 0,
+            "candidate_misses": 0,
+            "realtime_hits": 0,
+            "realtime_misses": 0,
+            "katakana_blocks": 0,
+            "user_correction_hits": 0,
+            "custom_rule_hits": 0,
+            "modeless_hits": 0,
+            "user_dict_hits": 0,
+        }
         model_key = _model_fingerprint(Path(self.model_path))
         store_override = os.environ.get("YAMATANA_CANDIDATE_STORE")
         store_path = Path(
@@ -215,6 +350,23 @@ class OnnxDualEncoderIMEReranker:
             or (product_data_dir() / "candidate_embeddings.sqlite3")
         )
         self.candidate_store = PersistentEmbeddingStore(store_path, model_key)
+        self.user_corrections: dict[tuple[str, str], str] = (
+            self.candidate_store.load_user_corrections()
+        )
+        self.user_dictionary_lookup: dict[str, list[str]] = build_reading_lookup(
+            load_user_dictionary()
+        )
+        # Fast two-phase pre-hydration: load top 10k immediately (<150ms) so the
+        # named pipe opens fast, then stream up to 50k in a background thread.
+        if self.candidate_store.enabled:
+            fast_preloaded = self.candidate_store.load_recent(limit=10_000)
+            if fast_preloaded:
+                self.candidate_cache.update(fast_preloaded)
+            threading.Thread(
+                target=self._hydrate_candidate_cache_async,
+                name="yamatana-cache-hydrate",
+                daemon=True,
+            ).start()
         configured_warmup = os.environ.get("YAMATANA_CANDIDATE_WARMUP_LIMIT")
         if candidate_warmup_limit is not None:
             self.candidate_warmup_limit = max(0, int(candidate_warmup_limit))
@@ -305,18 +457,246 @@ class OnnxDualEncoderIMEReranker:
         self.candidate_store.put_many([word], emb.reshape(1, -1))
         return emb
 
+    @staticmethod
+    def _build_domain_hint(domain: str, profile: CustomInstructionProfile) -> str:
+        base_hint = _DOMAIN_CONTEXT_HINTS.get(str(domain), "")
+        free_hint = profile.free_context.strip() if profile else ""
+        return " ".join(part for part in (base_hint, free_hint) if part).strip()
+
+    def _hydrate_candidate_cache_async(self) -> None:
+        try:
+            time.sleep(0.15)
+            if not self.candidate_store.enabled:
+                return
+            extra = self.candidate_store.load_recent(limit=50_000)
+            if extra:
+                with self._cache_lock:
+                    for word, vec in extra.items():
+                        self.candidate_cache.setdefault(word, vec)
+        except Exception:
+            LOG.debug("background cache hydration skipped", exc_info=True)
+
+    def set_custom_instruction(
+        self, instruction: str, document_domain: Optional[str] = None
+    ) -> CustomInstructionProfile:
+        """Update custom instruction & rules in-place without reloading ONNX."""
+        if document_domain is not None:
+            self.document_domain = str(document_domain)
+        self.custom_instruction = str(instruction or "").strip()
+        self.custom_profile = parse_custom_instruction_profile(self.custom_instruction)
+        self.custom_rules = dict(self.custom_profile.replace_rules)
+        self.domain_hint = self._build_domain_hint(self.document_domain, self.custom_profile)
+        with self._cache_lock:
+            self.context_cache.clear()
+        return self.custom_profile
+
+    def reload_user_dictionary(
+        self,
+        path: Optional[str | Path] = None,
+        *,
+        warm_embeddings: bool = True,
+    ) -> int:
+        """Reload local user dictionary and immediately warm its candidate embeddings."""
+        entries = load_user_dictionary(path)
+        lookup = build_reading_lookup(entries)
+        with self._cache_lock:
+            self.user_dictionary_lookup = lookup
+        if warm_embeddings and entries:
+            words = [entry.word for entry in entries if entry.word]
+            try:
+                self.preload_candidates(words)
+            except Exception:
+                LOG.warning("could not pre-encode user dictionary words", exc_info=True)
+        return len(entries)
+
+    def _lookup_user_dictionary(
+        self, reading: str, candidate_words: Sequence[str]
+    ) -> Optional[str]:
+        if not reading or not candidate_words:
+            return None
+        norm_reading = normalize_reading(reading)
+        if not norm_reading:
+            return None
+        with self._cache_lock:
+            registered = self.user_dictionary_lookup.get(norm_reading)
+        if not registered:
+            return None
+        candidate_set = set(candidate_words)
+        for word in registered:
+            if word in candidate_set:
+                return word
+        return None
+
+    def _deterministic_rank_without_context(
+        self,
+        prefix: str,
+        suffix: str,
+        reading: str,
+        candidates: List[Dict[str, Any]],
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Apply user corrections, user dictionary, custom instruction rules, and
+        modeless width/English rules even when external sentence context is empty."""
+        words = [str(c.get("text", c.get("word", ""))) for c in candidates]
+        if not words:
+            return None
+        user_preferred = self._lookup_user_correction(reading, prefix, words)
+        user_dict_preferred = (
+            self._lookup_user_dictionary(reading, words) if user_preferred is None else None
+        )
+        custom_winner, custom_bonuses = (
+            score_custom_instruction_profile(self.custom_profile, reading, words)
+            if user_preferred is None and user_dict_preferred is None
+            else (None, {})
+        )
+        explicit_preferred = user_preferred or user_dict_preferred or custom_winner
+
+        width_scores = [
+            modeless_width_adjustment(
+                w,
+                words,
+                modeless_halfwidth=self.modeless_halfwidth,
+                digit_style=self.custom_profile.digit_style,
+                alpha_width=self.custom_profile.alpha_width,
+            )
+            for w in words
+        ]
+        english_scores = [
+            seamless_english_adjustment(
+                w, reading, prefix, suffix, words, seamless_english=self.seamless_english
+            )
+            for w in words
+        ]
+        has_custom_bonus = any(abs(v) > 1e-6 for v in custom_bonuses.values())
+        has_modeless_signal = any(abs(v) > 1e-6 for v in width_scores) or any(
+            v > 0.0 for v in english_scores
+        )
+        if explicit_preferred is None and not has_custom_bonus and not has_modeless_signal:
+            return None
+
+        if user_preferred is not None:
+            self._bump_stat("user_correction_hits")
+        elif user_dict_preferred is not None:
+            self._bump_stat("user_dict_hits")
+        elif custom_winner is not None or has_custom_bonus:
+            self._bump_stat("custom_rule_hits")
+        if has_modeless_signal:
+            self._bump_stat("modeless_hits")
+
+        scored = []
+        for idx, cand in enumerate(candidates):
+            word = words[idx]
+            original_rank = int(cand.get("rank", idx + 1))
+            base = -rank_prior_penalty(original_rank - 1, 0.12)
+            bonus = float(custom_bonuses.get(word, 0.0)) + width_scores[idx] + english_scores[idx]
+            if explicit_preferred is not None and word == explicit_preferred:
+                bonus += 10.0
+            scored.append({
+                "id": str(cand["id"]),
+                "text": word,
+                "score": float(round(base + bonus, 4)),
+                "final_score": float(round(base + bonus, 4)),
+                "orig_rank": original_rank,
+            })
+        scored.sort(key=lambda x: (x["final_score"], -x["orig_rank"]), reverse=True)
+        for new_rank, item in enumerate(scored, start=1):
+            item["rank"] = new_rank
+        return scored
+
+    def _bump_stat(self, key: str, delta: int = 1) -> None:
+        with self._stats_lock:
+            self._cache_stats[key] = self._cache_stats.get(key, 0) + int(delta)
+
+    def cache_stats(self) -> Dict[str, Any]:
+        """Return live cache hit/miss and safety-gate telemetry."""
+        with self._stats_lock:
+            stats = dict(self._cache_stats)
+        with self._cache_lock:
+            stats["context_cache_size"] = len(self.context_cache)
+            stats["candidate_cache_size"] = len(self.candidate_cache)
+            stats["user_corrections_count"] = len(self.user_corrections)
+        ctx_total = stats["context_hits"] + stats["context_misses"]
+        cand_total = stats["candidate_hits"] + stats["candidate_misses"]
+        stats["context_hit_rate"] = round(
+            (stats["context_hits"] / ctx_total) if ctx_total else 1.0, 4
+        )
+        stats["candidate_hit_rate"] = round(
+            (stats["candidate_hits"] / cand_total) if cand_total else 1.0, 4
+        )
+        return stats
+
+    def _correction_context_key(self, preceding_text: str) -> str:
+        safe = select_safe_local_context(preceding_text, max_chars=16)
+        return safe.strip()
+
+    def record_user_correction(
+        self,
+        reading: str,
+        preceding_text: str,
+        preferred_surface: str,
+        rejected_surface: str = "",
+    ) -> None:
+        """Record an explicit human override so AI respects it immediately."""
+        reading = str(reading).strip()
+        preferred_surface = str(preferred_surface).strip()
+        rejected_surface = str(rejected_surface).strip()
+        if not reading or not preferred_surface:
+            return
+        ctx_key = self._correction_context_key(preceding_text)
+        with self._cache_lock:
+            self.user_corrections[(reading, ctx_key)] = preferred_surface
+        self.candidate_store.record_user_correction(
+            reading, ctx_key, preferred_surface, rejected_surface
+        )
+
+    def _lookup_user_correction(
+        self, reading: str, local_prefix: str, candidate_words: Sequence[str]
+    ) -> Optional[str]:
+        if not self.user_correction_priority or not reading or not candidate_words:
+            return None
+        ctx_key = self._correction_context_key(local_prefix)
+        candidate_set = set(candidate_words)
+        with self._cache_lock:
+            exact = self.user_corrections.get((reading, ctx_key))
+            if exact and exact in candidate_set:
+                return exact
+            # Also match a shorter suffix-aligned context key if present.
+            best_len = -1
+            best_surface: Optional[str] = None
+            for (stored_reading, stored_ctx), surface in self.user_corrections.items():
+                if stored_reading != reading or surface not in candidate_set:
+                    continue
+                if stored_ctx and ctx_key.endswith(stored_ctx) and len(stored_ctx) > best_len:
+                    best_len = len(stored_ctx)
+                    best_surface = surface
+            if best_surface is not None:
+                return best_surface
+            fallback = self.user_corrections.get((reading, ""))
+            if fallback and fallback in candidate_set:
+                return fallback
+        return None
+
     def _get_context_vectors(self, context_queries: Sequence[str]) -> np.ndarray:
-        """Return cached context vectors, encoding only cache misses."""
+        """Return LRU-cached context vectors, encoding only cache misses."""
         queries = tuple(str(query) for query in context_queries)
         with self._cache_lock:
             self.context_cache_signature = queries
-            missing = [query for query in dict.fromkeys(queries)
-                       if query not in self.context_cache]
+            unique_queries = list(dict.fromkeys(queries))
+            missing = []
+            for query in unique_queries:
+                if query in self.context_cache:
+                    self.context_cache.move_to_end(query)
+                    self._bump_stat("context_hits")
+                else:
+                    missing.append(query)
+                    self._bump_stat("context_misses")
         if missing:
             embeddings = self.encode_texts(missing, max_length=self.context_chars)
             with self._cache_lock:
                 for query, embedding in zip(missing, embeddings):
                     self.context_cache[query] = embedding
+                    self.context_cache.move_to_end(query)
+                while len(self.context_cache) > self.max_context_cache:
+                    self.context_cache.popitem(last=False)
         if not queries:
             return np.empty((0, 384), dtype=np.float32)
         with self._cache_lock:
@@ -325,11 +705,10 @@ class OnnxDualEncoderIMEReranker:
     def _get_cached_context_vectors(
         self, context_queries: Sequence[str]
     ) -> Optional[np.ndarray]:
-        """Read context vectors without encoding or mutating the cache.
+        """Read context vectors without encoding or evicting the LRU cache.
 
-        This is the Space/explicit-conversion path.  It only reads the cache;
-        the separate wait helper may wait for an already-running prefetch, but
-        it never starts a model forward pass on the named-pipe request thread.
+        This is the Space/realtime zero-block path.  It only reads the cache;
+        if every query is present it records cache hits and returns immediately.
         """
         queries = tuple(str(query) for query in context_queries)
         if not queries:
@@ -337,6 +716,9 @@ class OnnxDualEncoderIMEReranker:
         with self._cache_lock:
             if any(query not in self.context_cache for query in queries):
                 return None
+            for query in dict.fromkeys(queries):
+                self.context_cache.move_to_end(query)
+                self._bump_stat("context_hits")
             return np.stack([self.context_cache[query] for query in queries], axis=0)
 
     def _clear_context_cache(self) -> None:
@@ -594,12 +976,31 @@ class OnnxDualEncoderIMEReranker:
             missing = (words if not allow_encode
                        else [word for word in words if word])
             if any(word not in self.candidate_cache for word in missing):
+                self._bump_stat("candidate_misses")
                 return None
+            self._bump_stat("candidate_hits", len(words))
 
         cand_vectors = np.stack([self.get_candidate_embedding(w) for w in words], axis=0)  # (K, 384)
         cos_sims = np.dot(cand_vectors, ctx_vector)  # (K,)
+        user_preferred = self._lookup_user_correction(reading, prefix, words)
+        if user_preferred is not None:
+            self._bump_stat("user_correction_hits")
+        user_dict_preferred = (
+            self._lookup_user_dictionary(reading, words) if user_preferred is None else None
+        )
+        if user_dict_preferred is not None:
+            self._bump_stat("user_dict_hits")
+        custom_winner, custom_bonuses = (
+            score_custom_instruction_profile(self.custom_profile, reading, words)
+            if user_preferred is None and user_dict_preferred is None
+            else (None, {})
+        )
+        if custom_winner is not None or any(abs(v) > 1e-6 for v in custom_bonuses.values()):
+            self._bump_stat("custom_rule_hits")
+        explicit_preferred = user_preferred or user_dict_preferred or custom_winner
 
         scored_candidates = []
+        any_modeless = False
         for idx, cand in enumerate(candidates):
             word = words[idx]
             original_rank = int(cand.get("rank", idx + 1))
@@ -611,17 +1012,66 @@ class OnnxDualEncoderIMEReranker:
                 if self.enable_lexical_grounding
                 else 0.0
             )
+            style_bonus = (
+                0.0
+                if self.custom_profile.digit_style in {"full", "kanji"}
+                else orthographic_style_bonus(word, words) * 0.65
+            )
+            loanword_adj = (
+                0.0
+                if self.custom_profile.script_style in {"english", "japanese_no_katakana"}
+                else loanword_context_adjustment(word, reading, prefix, suffix, words)
+            )
+            width_adj = modeless_width_adjustment(
+                word,
+                words,
+                modeless_halfwidth=self.modeless_halfwidth,
+                digit_style=self.custom_profile.digit_style,
+                alpha_width=self.custom_profile.alpha_width,
+            )
+            english_adj = seamless_english_adjustment(
+                word, reading, prefix, suffix, words, seamless_english=self.seamless_english
+            )
+            if abs(width_adj) > 1e-6 or english_adj > 0.0:
+                any_modeless = True
+            idiom_penalty = idiom_numeral_corruption_penalty(word, words)
             mora_penalty = self.compute_length_and_mora_penalty(word, reading)
-            reading_penalty = reading_identity_penalty(word, reading, words)
-            rank_prior = max(0.0, 0.04 * (len(candidates) - original_rank) / max(1, len(candidates)))
+            # Never penalize a hiragana Mozc rank-1 candidate unless a clear
+            # loanword katakana alternative exists (e.g. ぱそこん -> パソコン).
+            if idx == 0 and _HIRAGANA_RE.fullmatch(word):
+                has_loanword_alt = any(is_likely_loanword_katakana(w) for w in words[1:])
+                reading_penalty = (
+                    reading_identity_penalty(word, reading, words) if has_loanword_alt else 0.0
+                )
+            else:
+                reading_penalty = reading_identity_penalty(word, reading, words)
+            katakana_penalty = (
+                katakana_passthrough_penalty(word, reading, words)
+                if self.katakana_guard
+                else 0.0
+            )
+            # Sublinear Mozc rank prior: preserves a correct Mozc rank-1 candidate
+            # against tiny cosine noise while letting genuine homophone/loanword
+            # context matches win cleanly.
+            rank_prior = -rank_prior_penalty(original_rank - 1, 0.08)
+            custom_bonus = float(custom_bonuses.get(word, 0.0))
+            user_bonus = 10.0 if (explicit_preferred is not None and word == explicit_preferred) else 0.0
 
             final_score = (
                 raw_sim * 2.0
                 + gram_bonus
                 + context_bonus
+                + style_bonus
+                + loanword_adj
+                + width_adj
+                + english_adj
+                + custom_bonus
+                - idiom_penalty
                 - mora_penalty
                 - reading_penalty
+                - katakana_penalty
                 + rank_prior
+                + user_bonus
             )
 
             scored_item = dict(cand)
@@ -632,9 +1082,56 @@ class OnnxDualEncoderIMEReranker:
             scored_item["context_bonus"] = round(context_bonus, 4)
             scored_item["mora_penalty"] = round(mora_penalty, 4)
             scored_item["reading_penalty"] = round(reading_penalty, 4)
+            scored_item["katakana_penalty"] = round(katakana_penalty, 4)
+            scored_item["user_bonus"] = round(user_bonus, 4)
             scored_candidates.append(scored_item)
 
+        if any_modeless:
+            self._bump_stat("modeless_hits")
         scored_candidates.sort(key=lambda x: x["final_score"], reverse=True)
+
+        # Hard safety guards (skipped if the user explicitly taught a preference,
+        # or if modeless half-width / English promotion intentionally won):
+        # 1. Never corrupt natural hiragana functional words / inflectional stems
+        #    (e.g. し+ている -> 知, 何し+ている -> 何知, ので -> 野出, 精度改善 -> 精度かいぜん).
+        # 2. Never demote an inflected kanji phrase or compound to raw katakana
+        #    (e.g. 雨だ -> アメダ, 精度改善 -> 精度カイゼン), while preserving loanwords.
+        if explicit_preferred is None and not any_modeless and scored_candidates and words:
+            mozc_top_word = words[0]
+            top_word = str(scored_candidates[0].get("text", scored_candidates[0].get("word", "")))
+            if should_protect_hiragana_mozc_top(
+                top_word, mozc_top_word, reading, suffix
+            ):
+                mozc_idx = next(
+                    (
+                        i for i, item in enumerate(scored_candidates)
+                        if str(item.get("text", item.get("word", ""))) == mozc_top_word
+                    ),
+                    None,
+                )
+                if mozc_idx is not None and mozc_idx > 0:
+                    promoted = scored_candidates.pop(mozc_idx)
+                    scored_candidates.insert(0, promoted)
+            elif self.katakana_guard and should_block_katakana_demotion(
+                top_word, mozc_top_word, reading, words
+            ):
+                self._bump_stat("katakana_blocks")
+                safe_index = next(
+                    (
+                        i for i, item in enumerate(scored_candidates)
+                        if not should_block_katakana_demotion(
+                            str(item.get("text", item.get("word", ""))),
+                            mozc_top_word,
+                            reading,
+                            words,
+                        )
+                    ),
+                    None,
+                )
+                if safe_index is not None and safe_index > 0:
+                    promoted = scored_candidates.pop(safe_index)
+                    scored_candidates.insert(0, promoted)
+
         for new_rank, item in enumerate(scored_candidates, start=1):
             item["rank"] = new_rank
             item["score"] = float(item["final_score"])
@@ -652,13 +1149,31 @@ class OnnxDualEncoderIMEReranker:
         if not candidates:
             return {"request_id": request_id, "candidates": []}
 
-        # 1. Safe Context Selection
+        # 1. Safe Bidirectional Context Selection
         local_prefix = select_safe_local_context(prefix, max_chars=self.context_chars)
-        context_query = local_prefix.strip()
+        context_query = compose_context_query(
+            prefix, suffix, max_chars=self.context_chars, domain_hint=self.domain_hint
+        )
 
-        # Zero or ambiguous context safety gate
+        # Zero or ambiguous context safety gate (do not wipe LRU cache!).
+        # Still honor explicit user corrections, user dictionary, custom
+        # instruction rules, and modeless half-width/English preferences.
         if not context_query or content_signal_length(context_query) < 2:
-            self._clear_context_cache()
+            deterministic = self._deterministic_rank_without_context(
+                local_prefix, suffix, reading, candidates
+            )
+            if deterministic is not None:
+                return {
+                    "request_id": request_id,
+                    "candidates": [
+                        {
+                            "id": str(item["id"]),
+                            "score": float(item["score"]),
+                            "rank": int(item["rank"]),
+                        }
+                        for item in deterministic
+                    ],
+                }
             clean_fallback = [
                 {
                     "id": str(c["id"]),
@@ -786,12 +1301,7 @@ class OnnxDualEncoderIMEReranker:
             )
         signature = tuple(context_queries)
         with self._cache_lock:
-            if signature != self._context_prefetch_signature:
-                # Context vectors are tied to the current document context.
-                # Never retain an older context generation after it changes.
-                self.context_cache.clear()
-                self.context_cache_signature = ()
-                self._context_prefetch_signature = signature
+            self._context_prefetch_signature = signature
         self._get_context_vectors(context_queries)
         return self._prefetch_response(request)
 

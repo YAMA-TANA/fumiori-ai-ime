@@ -43,6 +43,16 @@ def _find_bazel_output(relative: str) -> Path:
     return matches[0].resolve()
 
 
+def _find_mozc_tool() -> Path:
+    try:
+        return _find_bazel_output("gui/tool/mozc_tool_win.exe")
+    except FileNotFoundError:
+        fallback = ROOT / "build" / "extracted_mozc" / "PFiles" / "Mozc" / "mozc_tool.exe"
+        if fallback.exists():
+            return fallback.resolve()
+        raise
+
+
 def _make_privacy_rtf(source: Path, target: Path) -> None:
     def encode(text: str) -> str:
         result: list[str] = []
@@ -209,8 +219,12 @@ def build_msi() -> Path:
     _make_privacy_rtf(ROOT / "PRIVACY.md", privacy_rtf)
     file_count = _make_runtime_fragment(runtime_wxs)
     support = _stage_support_files()
+    wix_compression = os.environ.get("YAMATANA_WIX_COMPRESSION", "low")
     installer_text = (MOZC / "win32" / "installer" / "installer_oss_64bit.wxs").read_text(
         encoding="utf-8"
+    )
+    installer_text = installer_text.replace(
+        'CompressionLevel="high"', f'CompressionLevel="{wix_compression}"'
     )
     installer_wxs.write_text(installer_text, encoding="utf-8")
 
@@ -232,7 +246,7 @@ def build_msi() -> Path:
         "MozcServer64Path": str(_find_bazel_output("server/mozc_server_win.exe")),
         "MozcCacheService64Path": str(_find_bazel_output("win32/cache_service/mozc_cache_service.exe")),
         "MozcRenderer64Path": str(_find_bazel_output("renderer/win32/win32_renderer_main.exe")),
-        "MozcToolPath": str(_find_bazel_output("gui/tool/mozc_tool_win.exe")),
+        "MozcToolPath": str(_find_mozc_tool()),
         "CustomActions64Path": str(_find_bazel_output("win32/custom_action/custom_action.dll")),
         "DocumentsDir": str(MOZC / "data" / "installer"),
         "QtDir": str(support),
