@@ -42,9 +42,17 @@ try:
         should_block_katakana_demotion,
         should_protect_hiragana_mozc_top,
         english_continuation,
+        contextual_english_evidence,
+        is_ambiguous_english,
     )
 except Exception:  # Lightweight unit-test stubs may omit ranker.scoring.
     def english_continuation(raw_ascii, preceding_text, candidate):
+        return False
+
+    def contextual_english_evidence(text, prefix, suffix):
+        return 0.0
+
+    def is_ambiguous_english(text, reading=""):
         return False
 
     def should_block_katakana_demotion(
@@ -369,6 +377,13 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
                 continue
             scores = [float(vector @ self.get_candidate_embedding(word)) - self.multislot_rank_prior * rank
                       for rank, word in enumerate(alternatives)]
+            if self.seamless_english and any(
+                not word.isascii() and not is_ambiguous_english(word) for word in alternatives
+            ):
+                for candidate_index, word in enumerate(alternatives):
+                    if is_ambiguous_english(word, reading):
+                        evidence = contextual_english_evidence(word, prefix, suffix)
+                        scores[candidate_index] += 0.34 * evidence if evidence else -0.15
             order = sorted(range(len(scores)), key=scores.__getitem__, reverse=True)
             winner, runner = order[:2]
             margin = scores[winner] - scores[runner]

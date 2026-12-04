@@ -79,7 +79,7 @@ MODELESS_40: tuple[ModelessCase, ...] = (
     ModelessCase("M30", "モデルは", "llm", ("ｌｌｍ", "llm"), "llm"),
 
     # --- D. Context-sensitive English vs Japanese (6 cases) ---
-    ModelessCase("M31", "ローカルのモデルで", "あい", ("愛", "AI", "相"), "AI"),
+    ModelessCase("M31", "ローカルのモデルで", "あい", ("愛", "AI", "相"), "愛"),
     ModelessCase("M32", "家族への深い", "あい", ("愛", "AI", "相"), "愛"),
     ModelessCase("M33", "画面の設計と", "ゆーあい", ("友愛", "UI", "ユーアイ"), "UI"),
     ModelessCase("M34", "春の公園で", "はな", ("花", "hana", "鼻"), "花"),

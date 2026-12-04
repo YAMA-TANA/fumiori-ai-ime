@@ -617,6 +617,30 @@ std::string RawAsciiForSegment(const Segments& segments, size_t index,
   return raw;
 }
 
+bool AddAmbiguousLatinCandidate(std::string raw, converter::Segment* segment) {
+  if (raw.size() < 2 || raw.size() > 5 || segment->candidates_size() == 0) return false;
+  std::string lower = raw;
+  Util::LowerString(&lower);
+  constexpr std::string_view kAlternatives[] = {
+      "ai", "ui", "app", "make", "take", "code", "data", "log", "run", "test",
+  };
+  if (std::find(std::begin(kAlternatives), std::end(kAlternatives), lower) ==
+      std::end(kAlternatives)) return false;
+  if (lower == "ai") raw = "AI";
+  if (lower == "ui") raw = "UI";
+  for (const auto* candidate : segment->candidates()) {
+    if (candidate->value == raw) return false;
+  }
+  const int index = static_cast<int>(std::min<size_t>(4, segment->candidates_size()));
+  auto* candidate = segment->insert_candidate(index);
+  candidate->key = candidate->content_key = segment->key();
+  candidate->value = candidate->content_value = raw;
+  candidate->attributes = converter::Attribute::ENGLISH |
+                          converter::Attribute::NO_LEARNING |
+                          converter::Attribute::NO_VARIANTS_EXPANSION;
+  return true;
+}
+
 ai_ranker::BatchSegmentInput BuildBatchSegmentInput(
     const Segments& segments, size_t index, absl::string_view document_prefix,
     absl::string_view document_suffix,
@@ -958,7 +982,10 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
   // dictionary so newly added entries work in 0 ms without restarting Mozc.
   bool user_dict_applied = ApplyLocalUserDictionary(segments);
   const auto flags = fumiori::GetInputSettings();
-  if (dictionary_ != nullptr && flags.typo_correction && !segments->resized() &&
+  const bool add_latin = flags.auto_english_phrase &&
+      request.context().input_field_type() == commands::Context::NORMAL;
+  if ((add_latin || (dictionary_ != nullptr && flags.typo_correction)) &&
+      !segments->resized() &&
       request.request_type() == ConversionRequest::CONVERSION &&
       request.composer().GetInputMode() == transliteration::HIRAGANA &&
       request.composer().GetCursor() == request.composer().GetLength()) {
@@ -970,8 +997,13 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
     for (size_t index = from; index < count; ++index) {
       auto* segment = segments->mutable_conversion_segment(index);
       const std::string raw = RawAsciiForSegment(*segments, index, request.composer());
-      user_dict_applied |= fumiori::AddJapaneseTypingCorrections(
-          raw, segment->key(), *dictionary_, flags.typo_auto_commit_live, segment);
+      if (dictionary_ != nullptr && flags.typo_correction) {
+        user_dict_applied |= fumiori::AddJapaneseTypingCorrections(
+            raw, segment->key(), *dictionary_, flags.typo_auto_commit_live, segment);
+      }
+      if (add_latin) {
+        user_dict_applied |= AddAmbiguousLatinCandidate(raw, segment);
+      }
     }
   }
 

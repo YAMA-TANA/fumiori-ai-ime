@@ -17,23 +17,143 @@ def edit(checkout, relative, replacements):
 ENGLISH_CANDIDATES = r'''
 namespace {
 
+void AddEnglishValue(Segment* segment, std::string_view value) {
+  for (const auto* existing : segment->candidates()) {
+    if (existing->value == value) return;
+  }
+  auto* candidate = segment->add_candidate();
+  candidate->key = candidate->content_key = segment->key();
+  candidate->value = candidate->content_value = value;
+  candidate->attributes = converter::Attribute::NO_LEARNING |
+                          converter::Attribute::NO_VARIANTS_EXPANSION |
+                          converter::Attribute::ENGLISH;
+}
+
+bool FillFumioriMixedConversion(const composer::Composer& composer,
+                               const ConversionRequest& request,
+                               const ConverterInterface& converter,
+                               bool prediction, Segments* segments) {
+  if (!fumiori::GetInputSettings().auto_english_phrase ||
+      composer.GetInputMode() != transliteration::HIRAGANA ||
+      composer.GetInputFieldType() != commands::Context::NORMAL ||
+      composer.GetCursor() != composer.GetLength()) return false;
+  const std::string raw = composer.GetRawString();
+  const auto english = fumiori::FindMixedEnglishSpans(raw);
+  if (english.empty()) return false;
+  const std::string key = composer.GetQueryForConversion();
+  const size_t key_length = Util::CharsLen(key);
+  if (key_length != composer.GetLength()) return false;
+
+  // Keep raw key spans aligned with Mozc's reading and cursor positions.
+  std::vector<size_t> raw_offsets;
+  raw_offsets.reserve(key_length + 1);
+  for (size_t i = 0; i <= key_length; ++i) {
+    raw_offsets.push_back(composer.GetRawSubString(0, i).size());
+  }
+  const auto key_position = [&](size_t raw_position) -> std::optional<size_t> {
+    const auto it = std::lower_bound(raw_offsets.begin(), raw_offsets.end(), raw_position);
+    if (it == raw_offsets.end() || *it != raw_position) return std::nullopt;
+    return it - raw_offsets.begin();
+  };
+
+  Segments result = *segments;
+  result.clear_conversion_segments();
+  auto append_japanese = [&](size_t first, size_t last) {
+    if (first == last) return true;
+    const auto kana = Util::Utf8SubString(key, first, last - first);
+    if (std::all_of(kana.begin(), kana.end(), [](unsigned char c) { return c < 128; })) {
+      return false;
+    }
+    composer::Composer slice = composer;
+    if (last < key_length) slice.DeleteRange(last, key_length - last);
+    if (first > 0) slice.DeleteRange(0, first);
+    if (slice.GetQueryForConversion() != kana) return false;
+    auto options = request.options();
+    options.request_type = ConversionRequest::CONVERSION;
+    options.skip_slow_rewriters = true;
+    options.used_in_predictor_realtime_conversion = false;
+    const auto local = ConversionRequestBuilder().SetConversionRequestView(request)
+                           .SetComposer(slice).SetOptions(std::move(options))
+                           .SetKey(kana).Build();
+    Segments japanese = *segments;
+    if (!converter.StartConversion(local, &japanese)) return false;
+    for (const Segment& segment : japanese.conversion_segments()) {
+      if (segment.candidates_size() == 0) return false;
+      *result.add_segment() = segment;
+    }
+    return true;
+  };
+
+  size_t start = 0;
+  for (const auto& span : english) {
+    const auto first = key_position(span.begin);
+    const auto last = key_position(span.end);
+    if (!first || !last || *last <= *first || *first < start ||
+        !append_japanese(start, *first)) return false;
+    auto* segment = result.add_segment();
+    segment->set_key(Util::Utf8SubString(key, *first, *last - *first));
+    AddEnglishValue(segment, span.value);
+    AddEnglishValue(segment, std::string_view(raw).substr(span.begin, span.end - span.begin));
+    AddEnglishValue(segment, segment->key());
+    start = *last;
+  }
+  if (!append_japanese(start, key_length)) return false;
+
+  if (prediction) {
+    std::string best;
+    for (const auto& segment : result.conversion_segments()) best += segment.candidate(0).value;
+    result.InitForConvert(key);
+    auto* segment = result.mutable_conversion_segment(0);
+    AddEnglishValue(segment, best);
+    segment->mutable_candidate(0)->attributes |= converter::Attribute::REALTIME_TOP;
+    AddEnglishValue(segment, composer.GetStringForPreedit());
+  }
+  *segments = result;
+  return true;
+}
+
+bool AddFumioriCompactSuggestion(const composer::Composer& composer, Segments* segments) {
+  if (!fumiori::GetInputSettings().auto_english_phrase ||
+      composer.GetInputMode() != transliteration::HIRAGANA ||
+      composer.GetInputFieldType() != commands::Context::NORMAL ||
+      composer.GetCursor() != composer.GetLength() ||
+      segments->conversion_segments_size() > 1) return false;
+  const auto raw = composer.GetRawString();
+  const auto key = composer.GetQueryForConversion();
+  const auto alias = fumiori::EnglishAliasForJapaneseName(raw);
+  constexpr std::string_view kLatin = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  if (alias.empty() && key.find_first_of(kLatin) == std::string::npos) return false;
+  const auto value = alias.empty() ? fumiori::SegmentCompactEnglish(raw) : std::string(alias);
+  if (value.empty()) return false;
+  if (segments->conversion_segments_size() == 0) {
+    segments->InitForConvert(key);
+    AddEnglishValue(segments->mutable_conversion_segment(0), composer.GetStringForPreedit());
+  }
+  auto* segment = segments->mutable_conversion_segment(0);
+  if (segment->key() != key) return false;
+  AddEnglishValue(segment, value);
+  return true;
+}
+
 bool FillFumioriEnglishCandidates(const composer::Composer& composer,
                                   bool allow_partial, Segments* segments) {
-  if (!fumiori::GetInputSettings().auto_english_phrase ||
+  const auto settings = fumiori::GetInputSettings();
+  if (!settings.auto_english_phrase ||
       composer.GetInputMode() != transliteration::HIRAGANA ||
       composer.GetInputFieldType() == commands::Context::PASSWORD ||
       composer.GetCursor() != composer.GetLength()) return false;
   const std::string raw = composer.GetRawString();
-  if (raw.find(' ') == std::string::npos) return false;
-  const auto settings = fumiori::GetInputSettings();
   const auto phrase = fumiori::AnalyzeEnglishPhrase(
       raw, settings.typo_correction, allow_partial);
-  if (phrase.value.empty() || phrase.japanese_tail != std::string::npos) return false;
+  if (phrase.japanese_tail != std::string::npos) return false;
+  const auto completion = phrase.value.empty()
+                              ? fumiori::CompleteEnglishName(raw) : std::string_view{};
+  if (phrase.value.empty() && completion.empty()) return false;
 
   const std::string key = composer.GetQueryForConversion();
   segments->InitForConvert(key);
   auto* segment = segments->mutable_conversion_segment(0);
-  auto add = [&](const std::string& value, bool correction) {
+  auto add = [&](const std::string& value, bool correction, bool english = true) {
     for (const auto* existing : segment->candidates()) {
       if (value == existing->value) return;
     }
@@ -44,6 +164,7 @@ bool FillFumioriEnglishCandidates(const composer::Composer& composer,
     candidate->content_value = value;
     candidate->attributes = converter::Attribute::NO_LEARNING |
                             converter::Attribute::NO_VARIANTS_EXPANSION;
+    if (english) candidate->attributes |= converter::Attribute::ENGLISH;
     if (segment->candidates_size() == 1) {
       candidate->attributes |= converter::Attribute::REALTIME_TOP;
     }
@@ -52,11 +173,22 @@ bool FillFumioriEnglishCandidates(const composer::Composer& composer,
       candidate->description = "誤字補正";
     }
   };
+  if (!completion.empty()) {
+    if (allow_partial) add(composer.GetStringForPreedit(), false, false);
+    add(std::string(completion), false);
+    add(raw, false);
+    add(composer.GetStringForPreedit(), false, false);
+    return true;
+  }
   if (phrase.corrected && !settings.typo_auto_commit_live) add(raw, false);
   add(phrase.value, phrase.corrected);
-  if (phrase.corrected) add(raw, false);
+  if (phrase.literal) return true;
+  add(raw, false);
   add(fumiori::EnglishTitleCase(phrase.value), false);
   add(fumiori::EnglishUpperCase(phrase.value), false);
+  if (raw.find(' ') == std::string::npos) {
+    add(composer.GetStringForPreedit(), false, false);
+  }
   return true;
 }
 
@@ -156,13 +288,109 @@ TEST_F(FumioriInputFeatureTest, EnglishPhraseCanReturnToJapanese) {
     ASSERT_TRUE(SendKey("Space", &session, &command));
   }
   InsertCharacterChars("one", &session, &command);
-  std::string committed;
   for (char ch : std::string("woyonde")) {
     InsertCharacterChars(std::string(1, ch), &session, &command);
-    if (command.output().has_result()) committed += command.output().result().value();
+    EXPECT_FALSE(command.output().has_result());
   }
-  EXPECT_EQ(committed, "japan as number one");
-  EXPECT_EQ(session.context().composer().GetRawString(), "woyonde");
+  EXPECT_EQ(session.context().composer().GetRawString(), "japan as number onewoyonde");
+  ASSERT_TRUE(SendKey("Enter", &session, &command));
+  ASSERT_TRUE(command.output().has_result());
+  EXPECT_TRUE(command.output().result().value().starts_with("japan as number one"));
+}
+
+TEST_F(FumioriInputFeatureTest, TechnicalNamesAndCompactPhrasesStayUncommitted) {
+  for (const auto [raw, expected] :
+       {std::pair<std::string_view, std::string_view>{"python", "Python"},
+        {"html", "HTML"}, {"pdf", "PDF"}, {"office", "Office"},
+        {"reddit", "Reddit"}, {"youtube", "YouTube"},
+        {"japanasnumberone", "Japan as Number One"},
+        {"thedieiscast", "The Die Is Cast"}, {"thediascast", "The Die Is Cast"}}) {
+    SCOPED_TRACE(raw);
+    Session session(*mock_data_engine_);
+    InitSessionToPrecomposition(&session);
+    commands::Command command;
+    InsertCharacterChars(std::string(raw), &session, &command);
+    EXPECT_SINGLE_SEGMENT(expected, command);
+    EXPECT_FALSE(command.output().has_result());
+    ASSERT_TRUE(SendKey("Enter", &session, &command));
+    EXPECT_RESULT(expected, command);
+  }
+}
+
+TEST_F(FumioriInputFeatureTest, OffersPythonCompletionFromPytho) {
+  Session session(*mock_data_engine_);
+  InitSessionToPrecomposition(&session);
+  commands::Command command;
+  InsertCharacterChars("pytho", &session, &command);
+  EXPECT_FALSE(command.output().has_result());
+  ASSERT_TRUE(SendKey("Space", &session, &command));
+  EXPECT_SINGLE_SEGMENT("Python", command);
+  ASSERT_TRUE(SendKey("Enter", &session, &command));
+  EXPECT_RESULT("Python", command);
+}
+
+TEST_F(FumioriInputFeatureTest, HtmlAndPdfThenJapaneseWithoutModeSwitch) {
+  Session session(*mock_data_engine_);
+  InitSessionToPrecomposition(&session);
+  commands::Command command;
+  InsertCharacterChars("html", &session, &command);
+  ASSERT_TRUE(SendKey("Space", &session, &command));
+  InsertCharacterChars("pdf", &session, &command);
+  EXPECT_SINGLE_SEGMENT("HTML PDF", command);
+  EXPECT_FALSE(command.output().has_result());
+  for (char ch : std::string("woyomu")) {
+    InsertCharacterChars(std::string(1, ch), &session, &command);
+    EXPECT_FALSE(command.output().has_result());
+  }
+  EXPECT_EQ(session.context().composer().GetRawString(), "html pdfwoyomu");
+  ASSERT_TRUE(SendKey("Enter", &session, &command));
+  ASSERT_TRUE(command.output().has_result());
+  EXPECT_TRUE(command.output().result().value().starts_with("HTML PDF"));
+}
+
+TEST_F(FumioriInputFeatureTest, EnglishNameInsideJapaneseStaysEditable) {
+  Session session(*mock_data_engine_);
+  InitSessionToPrecomposition(&session);
+  commands::Command command;
+  for (char ch : std::string("kinougithubactionsdehasiraseta")) {
+    InsertCharacterChars(std::string(1, ch), &session, &command);
+    EXPECT_FALSE(command.output().has_result());
+  }
+  EXPECT_EQ(session.context().composer().GetRawString(), "kinougithubactionsdehasiraseta");
+  EXPECT_NE(command.output().DebugString().find("GitHub Actions"), std::string::npos);
+  ASSERT_TRUE(SendKey("Space", &session, &command));
+  EXPECT_FALSE(command.output().has_result());
+  EXPECT_NE(command.output().DebugString().find("GitHub Actions"), std::string::npos);
+  ASSERT_TRUE(SendKey("Enter", &session, &command));
+  ASSERT_TRUE(command.output().has_result());
+  EXPECT_NE(command.output().result().value().find("GitHub Actions"), std::string::npos);
+}
+
+TEST_F(FumioriInputFeatureTest, CompactEnglishAndJapaneseNamesOfferAlternatives) {
+  for (const auto [raw, expected] :
+       {std::pair<std::string_view, std::string_view>{"canyousendmethefile", "can you send me the file"},
+        {"yokohama", "Yokohama"}}) {
+    SCOPED_TRACE(raw);
+    Session session(*mock_data_engine_);
+    InitSessionToPrecomposition(&session);
+    commands::Command command;
+    InsertCharacterChars(std::string(raw), &session, &command);
+    EXPECT_EQ(command.output().DebugString().find(expected), std::string::npos);
+    ASSERT_TRUE(SendKey("Tab", &session, &command));
+    EXPECT_FALSE(command.output().has_result());
+    EXPECT_NE(command.output().DebugString().find(expected), std::string::npos);
+  }
+}
+
+TEST_F(FumioriInputFeatureTest, AiIsOfferedAlongsideJapaneseConversion) {
+  Session session(*mock_data_engine_);
+  InitSessionToPrecomposition(&session);
+  commands::Command command;
+  InsertCharacterChars("ai", &session, &command);
+  ASSERT_TRUE(SendKey("Space", &session, &command));
+  ASSERT_TRUE(SendKey("Space", &session, &command));
+  EXPECT_FALSE(command.output().has_result());
+  EXPECT_NE(command.output().DebugString().find("\"AI\""), std::string::npos);
 }
 #endif
 
@@ -216,26 +444,6 @@ def patch_checkout(checkout):
   }
   const std::string composition = context_->composer().GetQueryForConversion();
   bool should_commit = (context_->state() == ImeContext::CONVERSION);'''),
-        ('''  SetSessionState(ImeContext::COMPOSITION, context_.get());
-  if (CanStartAutoConversion(key)) {''',
-         '''  SetSessionState(ImeContext::COMPOSITION, context_.get());
-  if (FumioriAsciiLetter(key) && FumioriEnglishAvailable(*context_)) {
-    const std::string raw = context_->composer().GetRawString();
-    if (raw.find(' ') != std::string::npos) {
-      const auto settings = fumiori::GetInputSettings();
-      const auto phrase = fumiori::AnalyzeEnglishPhrase(
-          raw, settings.typo_correction && settings.typo_auto_commit_live, true);
-      if (phrase.japanese_tail != std::string::npos) {
-        PushUndoContext();
-        CommitStringDirectly(raw.substr(0, phrase.japanese_tail), phrase.value, command);
-        for (char ch : raw.substr(phrase.japanese_tail)) {
-          context_->mutable_composer()->InsertCharacter(std::string(1, ch));
-        }
-        SetSessionState(ImeContext::COMPOSITION, context_.get());
-      }
-    }
-  }
-  if (CanStartAutoConversion(key)) {'''),
         ('''bool Session::Convert(commands::Command* command) {
   command->mutable_output()->set_consumed(true);''',
          '''bool Session::Convert(commands::Command* command) {
@@ -274,14 +482,19 @@ def patch_checkout(checkout):
         ('bool EngineConverter::Convert(const composer::Composer& composer) {',
          ENGLISH_CANDIDATES + 'bool EngineConverter::Convert(const composer::Composer& composer) {'),
         ('''  if (!converter_->StartConversion(conversion_request, &segments_)) {''',
-         '''  if (!FillFumioriEnglishCandidates(composer, false, &segments_) &&
+         '''  if (!FillFumioriMixedConversion(composer, conversion_request, *converter_, false, &segments_) &&
+      !FillFumioriEnglishCandidates(composer, false, &segments_) &&
       !converter_->StartConversion(conversion_request, &segments_)) {'''),
         ('''  bool result = converter_->StartPrediction(conversion_request, &segments_);''',
          '''  bool result = FillFumioriEnglishCandidates(composer, true, &segments_) ||
+                FillFumioriMixedConversion(composer, conversion_request, *converter_, true, &segments_) ||
                 converter_->StartPrediction(conversion_request, &segments_);'''),
         ('''  if (predict_expand || predict_first) {''',
-         '''  const bool english_phrase = FillFumioriEnglishCandidates(composer, true, &segments_);
+         '''  const bool english_phrase = FillFumioriEnglishCandidates(composer, true, &segments_) ||
+      FillFumioriMixedConversion(composer, conversion_request, *converter_, true, &segments_);
   if (!english_phrase && (predict_expand || predict_first)) {'''),
+        ('''    if (!result && predict_first) {''',
+         '''    if (!result && predict_first && !AddFumioriCompactSuggestion(composer, &segments_)) {'''),
         ('''  } else {
     converter_->PrependCandidates(conversion_request, previous_suggestions_,
                                   &segments_);
@@ -289,7 +502,8 @@ def patch_checkout(checkout):
          '''  } else if (!english_phrase) {
     converter_->PrependCandidates(conversion_request, previous_suggestions_,
                                   &segments_);
-  }'''),
+  }
+  if (!english_phrase) AddFumioriCompactSuggestion(composer, &segments_);'''),
         ('''  if (!IsLiveConversionSettingEnabled()) return -1;
   if (composer.Empty()) return -1;''',
          '''  const bool ordinary_live_enabled = IsLiveConversionSettingEnabled();
@@ -303,7 +517,7 @@ def patch_checkout(checkout):
     const auto& candidate = seg.candidate(0);
     const bool english = settings.auto_english_phrase &&
         (candidate.attributes & converter::Attribute::NO_LEARNING) &&
-        candidate.value.find(' ') != std::string::npos;
+        (candidate.attributes & converter::Attribute::ENGLISH);
     const bool correction = settings.typo_auto_commit_live &&
         (candidate.attributes & converter::Attribute::TYPING_CORRECTION);
     if ((!english && !correction) ||

@@ -105,3 +105,38 @@ def test_multislot_export_runs_one_context_pass_with_cached_candidates(tmp_path)
     finally:
         ranker.candidate_store.close()
 
+
+def test_multislot_ambiguity_uses_adjacent_context(tmp_path, monkeypatch):
+    artifact = (Path(__file__).resolve().parents[1] / "build/multislot-tuned/full-onnx"
+                / "dual-encoder-v2-70m-fp16.onnx")
+    if not artifact.is_file():
+        pytest.skip("optional tuned Multi-Slot ONNX artifact is unavailable")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    from ranker.onnx_dual_encoder_ranker import OnnxDualEncoderIMEReranker
+
+    ranker = OnnxDualEncoderIMEReranker(
+        settings={"compute_mode": "cpu"}, model_path=artifact,
+        candidate_store_path=tmp_path / "embeddings.sqlite", candidate_warmup_limit=0,
+    )
+    cases = (
+        ("研究チームは新しい", "モデルを公開した。", "AI"),
+        ("この道具を支えるのは人間ではなく", "だ。", "AI"),
+        ("生成AIが話題だが、ここで問われているのは人間の", "だ。", "愛"),
+        ("家族への", "を手紙に書いた。", "愛"),
+    )
+    try:
+        for prefix, suffix, expected in cases:
+            for words in (("愛", "AI", "あい", "アイ"), ("AI", "愛", "あい", "アイ")):
+                segment = {
+                    "id": "s0", "read": "あい", "raw_ascii": "ai",
+                    "preceding_text": prefix, "following_text": suffix,
+                    "candidates": [
+                        {"id": str(i), "text": word, "rank": i + 1}
+                        for i, word in enumerate(words)
+                    ],
+                }
+                chosen = ranker.rank_batch({"segments": [segment]})["segments"][0]
+                assert words[int(chosen["winner_id"])] == expected, (prefix, suffix, words)
+    finally:
+        ranker.candidate_store.close()
+

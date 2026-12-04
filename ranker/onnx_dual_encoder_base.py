@@ -47,6 +47,8 @@ from ranker.scoring import (
     rank_prior_penalty,
     reading_identity_penalty,
     seamless_english_adjustment,
+    contextual_english_evidence,
+    is_ambiguous_english,
     should_block_katakana_demotion,
     should_protect_hiragana_mozc_top,
 )
@@ -620,8 +622,10 @@ class OnnxDualEncoderIMEReranker:
         )
         explicit_preferred = user_preferred or user_dict_preferred or custom_winner
 
+        has_japanese = any(not word.isascii() and not is_ambiguous_english(word)
+                           for word in words)
         width_scores = [
-            modeless_width_adjustment(
+            0.0 if has_japanese and is_ambiguous_english(w, reading) else modeless_width_adjustment(
                 w,
                 words,
                 modeless_halfwidth=self.modeless_halfwidth,
@@ -1120,6 +1124,11 @@ class OnnxDualEncoderIMEReranker:
             english_adj = seamless_english_adjustment(
                 word, reading, prefix, suffix, words, seamless_english=self.seamless_english
             )
+            if self.seamless_english and is_ambiguous_english(word, reading) and any(
+                not other.isascii() and not is_ambiguous_english(other) for other in words
+            ):
+                evidence = contextual_english_evidence(word, prefix, suffix)
+                english_adj += 1.0 * evidence if evidence else -0.6
             if abs(width_adj) > 1e-6 or english_adj > 0.0:
                 any_modeless = True
             idiom_penalty = idiom_numeral_corruption_penalty(word, words)

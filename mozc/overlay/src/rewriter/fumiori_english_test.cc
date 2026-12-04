@@ -1,6 +1,7 @@
 #include "rewriter/english_detector.h"
 
 #include <string_view>
+#include <utility>
 
 #include "testing/gunit.h"
 
@@ -24,6 +25,27 @@ TEST(FumioriEnglishTest, RecognizesPhrasesWithoutPromotingSingleJapaneseWords) {
   EXPECT_EQ(EnglishUpperCase("japan as number one"), "JAPAN AS NUMBER ONE");
 }
 
+TEST(FumioriEnglishTest, RecognizesTechnicalNamesAndCompactPhrases) {
+  for (const auto [raw, expected] :
+       {std::pair<std::string_view, std::string_view>{"python", "Python"},
+        {"html", "HTML"}, {"pdf", "PDF"}, {"office", "Office"},
+        {"reddit", "Reddit"}, {"youtube", "YouTube"}, {"html pdf", "HTML PDF"},
+        {"japanasnumberone", "Japan as Number One"},
+        {"thedieiscast", "The Die Is Cast"},
+        {"thediAscast", "The Die Is Cast"}}) {
+    EXPECT_EQ(AnalyzeEnglishPhrase(raw, true, false).value, expected) << raw;
+  }
+  EXPECT_TRUE(AnalyzeEnglishPhrase("thediascast", false, false).value.empty());
+  EXPECT_TRUE(AnalyzeEnglishPhrase("thediascast", true, false).corrected);
+  EXPECT_FALSE(AnalyzeEnglishPhrase("thedieiscast", true, false).corrected);
+  EXPECT_EQ(CompleteEnglishName("pytho"), "Python");
+  EXPECT_TRUE(CompleteEnglishName("pyth").empty());
+  for (const std::string_view raw : {"ai", "hana", "konnichiha", "nihongo", "kanji"}) {
+    EXPECT_TRUE(AnalyzeEnglishPhrase(raw, true, true).value.empty()) << raw;
+    EXPECT_TRUE(CompleteEnglishName(raw).empty()) << raw;
+  }
+}
+
 TEST(FumioriEnglishTest, ResumesJapaneseAtVerifiedBoundary) {
   constexpr std::string_view raw = "japan as number onewoyonde";
   const auto phrase = AnalyzeEnglishPhrase(raw, true, true);
@@ -31,6 +53,49 @@ TEST(FumioriEnglishTest, ResumesJapaneseAtVerifiedBoundary) {
   ASSERT_NE(phrase.japanese_tail, std::string_view::npos);
   EXPECT_EQ(raw.substr(phrase.japanese_tail), "woyonde");
   EXPECT_EQ(AnalyzeEnglishPhrase("hello world", true, true).japanese_tail,
+            std::string_view::npos);
+}
+
+TEST(FumioriEnglishTest, FindsIndependentEnglishSpansInJapanese) {
+  constexpr std::string_view raw = "kinougithubactionsdepythonwougokasita";
+  const auto spans = FindMixedEnglishSpans(raw);
+  ASSERT_EQ(spans.size(), 2);
+  EXPECT_EQ(raw.substr(spans[0].begin, spans[0].end - spans[0].begin), "githubactions");
+  EXPECT_EQ(spans[0].value, "GitHub Actions");
+  EXPECT_EQ(raw.substr(spans[1].begin, spans[1].end - spans[1].begin), "python");
+  EXPECT_EQ(spans[1].value, "Python");
+  EXPECT_TRUE(FindMixedEnglishSpans("aishiteimasu").empty());
+  EXPECT_TRUE(FindMixedEnglishSpans("visual studio code").empty());
+  EXPECT_TRUE(FindMixedEnglishSpans("python").empty());
+}
+
+TEST(FumioriEnglishTest, CompactEnglishUsesWordEvidenceAndPreservesIdentifiers) {
+  EXPECT_EQ(SegmentCompactEnglish("canyousendmethefile"), "can you send me the file");
+  EXPECT_EQ(SegmentCompactEnglish("thequickbrownfox"), "the quick brown fox");
+  EXPECT_EQ(SegmentCompactEnglish("openaiapi"), "OpenAI API");
+  EXPECT_TRUE(SegmentCompactEnglish("ashitahayasumidesu").empty());
+  EXPECT_TRUE(SegmentCompactEnglish("asitamoyoroshiku").empty());
+  EXPECT_TRUE(AnalyzeEnglishPhrase("yokohama", true, false).value.empty());
+  EXPECT_EQ(EnglishAliasForJapaneseName("yokohama"), "Yokohama");
+  for (std::string_view literal : {"GPT-4o", "C++", "C#", "https://example.com/API"}) {
+    const auto phrase = AnalyzeEnglishPhrase(literal, true, false);
+    EXPECT_TRUE(phrase.literal) << literal;
+    EXPECT_EQ(phrase.value, literal);
+  }
+}
+
+TEST(FumioriEnglishTest, ResumesJapaneseAfterNamesAndCompactPhrases) {
+  for (const auto [raw, expected] :
+       {std::pair<std::string_view, std::string_view>{"pythonwotsukau", "Python"},
+        {"youtubewomiru", "YouTube"}, {"html woyomu", "HTML"},
+        {"html pdfwoyomu", "HTML PDF"}, {"japanasnumberonewoyomu", "Japan as Number One"},
+        {"thedieiscastwoyomu", "The Die Is Cast"}}) {
+    const auto phrase = AnalyzeEnglishPhrase(raw, true, true);
+    ASSERT_NE(phrase.japanese_tail, std::string_view::npos) << raw;
+    EXPECT_EQ(phrase.value, expected) << raw;
+    EXPECT_TRUE(raw.substr(phrase.japanese_tail).starts_with("wo")) << raw;
+  }
+  EXPECT_EQ(AnalyzeEnglishPhrase("officework", true, true).japanese_tail,
             std::string_view::npos);
 }
 

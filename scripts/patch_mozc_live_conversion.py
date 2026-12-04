@@ -36,6 +36,13 @@ namespace {
 
 bool IsLiveConversionSettingEnabled() {
 #ifdef _WIN32
+  wchar_t env_override[16] = {};
+  const DWORD override_length =
+      GetEnvironmentVariableW(L"YAMATANA_LIVE_CONVERSION", env_override, 16);
+  if (override_length > 0 && override_length < 16) {
+    return env_override[0] == L'1' || env_override[0] == L't' ||
+           env_override[0] == L'T';
+  }
   static std::mutex mu;
   static ULONGLONG last_check_ms = 0;
   static bool cached_enabled = false;
@@ -45,13 +52,6 @@ bool IsLiveConversionSettingEnabled() {
     return cached_enabled;
   }
   last_check_ms = now;
-
-  wchar_t env_override[16] = {};
-  if (GetEnvironmentVariableW(L"YAMATANA_LIVE_CONVERSION", env_override, 16) > 0) {
-    cached_enabled = (env_override[0] == L'1' || env_override[0] == L't' ||
-                      env_override[0] == L'T');
-    return cached_enabled;
-  }
 
   wchar_t local_appdata[MAX_PATH] = {};
   const DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", local_appdata, MAX_PATH);

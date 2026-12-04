@@ -924,17 +924,44 @@ _SEAMLESS_ENGLISH_CONTEXTUAL = {
     "ai", "ui", "app", "dev", "run", "fix", "log", "test", "code", "data",
     "make", "take", "open", "save", "push", "pull", "init", "echo", "curl",
     "grep", "diff", "ping", "port", "host", "path", "file", "dir", "env",
+    "hana", "koi", "sake", "sora", "yuki",
 }
 
-_SEAMLESS_TECH_CONTEXT_MARKERS = (
-    "ローカル", "モデル", "開発", "画面", "設計", "コード", "ビルド", "コマンド",
-    "アプリ", "クラウド", "サーバー", "サーバ", "関数", "型", "エラー", "デプロイ",
-    "ブラウザ", "テスト", "環境", "設定", "実行", "起動", "生成", "推論", "学習",
-    "プロンプト", "チャット", "エンジニア", "プロジェクト", "リポジトリ", "パイプ",
-    "ソフト", "ツール", "システム", "ネットワーク", "データベース", "フロント",
-    "バックエンド", "デザイン", "UI", "UX", "AI", "API", "GPU", "CPU", "Git",
-    "PR", "IME", "OS", "PC", "Python", "Docker", "Windows", "Mac", "Linux",
-)
+_ENGLISH_COMPOUND_HEADS = {
+    "ai": ("モデル", "エージェント", "アシスタント", "チャット", "研究", "開発", "生成", "搭載", "導入"),
+    "ui": ("デザイン", "コンポーネント", "設計"),
+}
+_ENGLISH_COMPOUND_PREFIXES = {
+    "ai": ("生成", "対話型", "人間ではなく", "人間の代わりに"),
+    "ui": ("新しい画面の",),
+    "make": ("コマンドの", "ビルドの"),
+}
+
+_ENGLISH_LETTER_READINGS = {
+    "ai": ("えーあい", "エーアイ"),
+    "ui": ("ゆーあい", "ユーアイ"),
+}
+
+
+def is_ambiguous_english(text: str, reading: str = "") -> bool:
+    word = unicodedata.normalize("NFKC", text).lower()
+    return (word in _SEAMLESS_ENGLISH_CONTEXTUAL
+            and reading not in _ENGLISH_LETTER_READINGS.get(word, ()))
+
+
+def contextual_english_evidence(text: str, prefix: str, suffix: str) -> float:
+    """Use the words bound to this token, not a topic word elsewhere in the sentence."""
+    word = unicodedata.normalize("NFKC", text).lower()
+    left = prefix.rstrip()
+    right = suffix.lstrip()
+    if word == "ai" and (left.endswith(("家族への", "人間の", "母の", "父の")) or
+                         right.startswith(("さん", "ちゃん", "くん"))):
+        return -1.0
+    if left.endswith(_ENGLISH_COMPOUND_PREFIXES.get(word, ())):
+        return 1.0
+    if right.startswith(_ENGLISH_COMPOUND_HEADS.get(word, ())):
+        return 1.0
+    return 0.0
 
 
 def is_fullwidth_ascii_or_digits(text: str) -> bool:
@@ -1007,9 +1034,7 @@ def seamless_english_adjustment(
     """Promote half-width ASCII words/URLs/code seamlessly in Japanese mode.
 
     - Unambiguous code/URL/file/email/version/IT identifiers win immediately.
-    - Contextual English words (``ai``, ``ui``, ``make``, ``test``) win when
-      surrounding text carries technical/English cues, while preserving
-      Japanese homographs (``愛``, ``負け``, ``花``) in ordinary prose.
+    - Ambiguous words are scored alongside the Japanese alternatives.
     """
     if not seamless_english or not candidate_text:
         return 0.0
@@ -1027,11 +1052,10 @@ def seamless_english_adjustment(
         # Prefer standard casing (UPPER for short acronyms like API/GPU, Title/exact otherwise)
         return 1.9
 
-    # 3. Context-sensitive short English tokens (e.g. AI vs 愛, UI vs 友愛)
-    if lower in _SEAMLESS_ENGLISH_CONTEXTUAL:
-        ctx = f"{prefix} {suffix}"
-        if any(marker in ctx for marker in _SEAMLESS_TECH_CONTEXT_MARKERS):
-            return 1.65
+    if reading in _ENGLISH_LETTER_READINGS.get(lower, ()):
+        return 1.9
+
+    if is_ambiguous_english(text):
         return 0.0
 
     # 4. Shift-capitalized English proper nouns (e.g. GitHub, Python, iPhone, React)
@@ -1047,6 +1071,7 @@ def english_continuation(raw_ascii: str, preceding_text: str, candidate: str) ->
     """Recognize an existing ASCII candidate after a committed English run."""
     return bool(
         re.fullmatch(r"[A-Za-z]{1,30}", raw_ascii)
+        and (not is_ambiguous_english(raw_ascii) or raw_ascii != raw_ascii.lower())
         and raw_ascii.casefold() == candidate.casefold()
         and re.search(r"(?:^|(?<=[^\w]))[A-Za-z]{2,30} $", preceding_text)
     )
