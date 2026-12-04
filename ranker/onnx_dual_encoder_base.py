@@ -388,6 +388,7 @@ class OnnxDualEncoderIMEReranker:
         self._pending_candidate_prefetch: Optional[Dict[str, Any]] = None
         self._candidate_prefetch_worker: Optional[threading.Thread] = None
         self._context_prefetch_signature: tuple[str, ...] = ()
+        self._last_live_activity_at: float = 0.0
 
         # This is deliberately best-effort and daemonized.  It fills the
         # on-disk dictionary from the packaged homophone vocabulary while
@@ -421,13 +422,13 @@ class OnnxDualEncoderIMEReranker:
             outputs = self.session.run(["embeddings"], ort_inputs)[0]
         return outputs.astype(np.float32)
 
-    def preload_candidates(self, words: Sequence[str]) -> None:
+    def preload_candidates(self, words: Sequence[str], *, persist: bool = True) -> None:
         """Pre-compute and cache candidate embeddings in memory and on disk."""
         with self._cache_lock:
             missing = [w for w in set(words) if w and w not in self.candidate_cache]
         if not missing:
             return
-        persisted = self.candidate_store.get_many(missing)
+        persisted = self.candidate_store.get_many(missing) if persist else {}
         if persisted:
             with self._cache_lock:
                 self.candidate_cache.update(persisted)
@@ -438,7 +439,8 @@ class OnnxDualEncoderIMEReranker:
         with self._cache_lock:
             for w, emb in zip(missing, embeddings):
                 self.candidate_cache[w] = emb
-        self.candidate_store.put_many(missing, embeddings)
+        if persist:
+            self.candidate_store.put_many(missing, embeddings)
 
     def get_candidate_embedding(self, word: str) -> np.ndarray:
         """Get candidate embedding with transparent in-memory caching."""
@@ -470,9 +472,11 @@ class OnnxDualEncoderIMEReranker:
                 return
             extra = self.candidate_store.load_recent(limit=50_000)
             if extra:
-                with self._cache_lock:
-                    for word, vec in extra.items():
-                        self.candidate_cache.setdefault(word, vec)
+                items = list(extra.items())
+                for start in range(0, len(items), 1000):
+                    with self._cache_lock:
+                        for word, vec in items[start:start + 1000]:
+                            self.candidate_cache.setdefault(word, vec)
         except Exception:
             LOG.debug("background cache hydration skipped", exc_info=True)
 
@@ -819,19 +823,30 @@ class OnnxDualEncoderIMEReranker:
         except (OSError, UnicodeError, json.JSONDecodeError, AttributeError) as exc:
             LOG.warning("could not read candidate vocabulary %s: %s", path, exc)
 
+    def _mark_live_activity(self) -> None:
+        """Record recent interactive IME traffic so background warmup yields."""
+        self._last_live_activity_at = time.monotonic()
+
     def _warm_candidate_dictionary(self) -> None:
         """Fill the persistent candidate dictionary opportunistically."""
-        # Let the pipe become ready before doing any bulk work.
-        time.sleep(0.2)
+        # Let startup and initial interactive typing settle before doing bulk work.
+        time.sleep(2.0)
         if not self.candidate_store.enabled:
             LOG.warning("candidate dictionary warmup skipped: persistent store unavailable")
             return
+        is_gpu = getattr(self, "device", "cpu") == "gpu"
+        batch_size = 256 if is_gpu else 16
+        configured_warmup = os.environ.get("YAMATANA_CANDIDATE_WARMUP_LIMIT")
+        effective_limit = self.candidate_warmup_limit
+        if not is_gpu and configured_warmup is None:
+            # Top 25k candidates already achieve ~100% cache hit rate on daily
+            # Japanese input; avoid pegging CPU for 20+ minutes on 500k rare words.
+            effective_limit = min(effective_limit, 25_000)
         batch: list[str] = []
         seen_count = 0
-        batch_size = 256
         try:
             for word in self._iter_candidate_vocabulary():
-                if seen_count >= self.candidate_warmup_limit:
+                if seen_count >= effective_limit:
                     break
                 batch.append(word)
                 seen_count += 1
@@ -843,6 +858,9 @@ class OnnxDualEncoderIMEReranker:
                     self.candidate_store.put_many(
                         missing, self.encode_texts(missing, max_length=16)
                     )
+                    if not is_gpu:
+                        # Keep idle background CPU gentle and prevent _model_lock starvation.
+                        time.sleep(0.20)
                 batch.clear()
             if batch:
                 self._wait_for_live_prefetch()
@@ -859,7 +877,7 @@ class OnnxDualEncoderIMEReranker:
             LOG.exception("candidate dictionary warmup failed")
 
     def _wait_for_live_prefetch(self) -> None:
-        """Yield bulk work while live context/candidate prefetch is active."""
+        """Yield bulk work while live typing or prefetch is active."""
         while True:
             with self._prefetch_condition:
                 active = (
@@ -870,9 +888,11 @@ class OnnxDualEncoderIMEReranker:
                     or (self._candidate_prefetch_worker is not None
                         and self._candidate_prefetch_worker.is_alive())
                 )
-            if not active:
+            last_activity = getattr(self, "_last_live_activity_at", 0.0)
+            recently_typing = last_activity > 0.0 and (time.monotonic() - last_activity) < 3.0
+            if not active and not recently_typing:
                 return
-            time.sleep(0.02)
+            time.sleep(0.05)
 
     def compute_length_and_mora_penalty(self, word: str, reading: str) -> float:
         """Penalize candidate words whose character length departs from expected reading."""

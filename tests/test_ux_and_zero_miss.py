@@ -347,3 +347,94 @@ def test_real_dual_encoder_katakana_guard_and_zero_miss_space_path():
             assert [s["winner_id"] for s in sp["segments"]] == ["c1", "c0"]
         finally:
             ranker.candidate_store.close()
+
+
+@pytest.mark.skipif(
+    not (Path(__file__).resolve().parents[1] / "models" / "onnx" / "dual-encoder-70m-fp16.onnx").exists(),
+    reason="Dual-Encoder ONNX model not present",
+)
+def test_real_dual_encoder_live_multi_segment_context_cold():
+    """Uncommitted 4-segment live conversion must score context on the first call."""
+    from ranker.onnx_dual_encoder_ranker import OnnxDualEncoderIMEReranker
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "live_cold.sqlite3"
+        ranker = OnnxDualEncoderIMEReranker(
+            settings={"compute_mode": "auto", "context_enabled": True, "context_chars": 128},
+            candidate_store_path=db,
+            candidate_warmup_limit=0,
+        )
+        try:
+            tsuki = {
+                "request_id": "live-tsuki-cold",
+                "inference_trigger": "realtime",
+                "segments": [
+                    {
+                        "id": "s0",
+                        "read": "つきと",
+                        "preceding_text": "",
+                        "following_text": "地球の距離を図る",
+                        "candidates": [{"id": "c0", "text": "月と"}, {"id": "c1", "text": "付きと"}],
+                    },
+                    {
+                        "id": "s1",
+                        "read": "ちきゅうの",
+                        "preceding_text": "月と",
+                        "following_text": "距離を図る",
+                        "candidates": [{"id": "c0", "text": "地球の"}, {"id": "c1", "text": "地級の"}],
+                    },
+                    {
+                        "id": "s2",
+                        "read": "きょりを",
+                        "preceding_text": "月と地球の",
+                        "following_text": "図る",
+                        "candidates": [{"id": "c0", "text": "距離を"}, {"id": "c1", "text": "巨利を"}],
+                    },
+                    {
+                        "id": "s3",
+                        "read": "はかる",
+                        "preceding_text": "月と地球の距離を",
+                        "following_text": "",
+                        "candidates": [
+                            {"id": "c0", "text": "図る"},
+                            {"id": "c1", "text": "測る"},
+                            {"id": "c2", "text": "量る"},
+                            {"id": "c3", "text": "計る"},
+                        ],
+                    },
+                ],
+            }
+            resp = ranker.rank_realtime_batch(tsuki)
+            assert resp["segments"][-1]["winner_id"] == "c1"
+            assert resp["segments"][-1]["confidence"] >= 0.65
+
+            taiju = {
+                "request_id": "live-taiju-cold",
+                "inference_trigger": "realtime",
+                "segments": [
+                    {
+                        "id": "s0",
+                        "read": "たいじゅうを",
+                        "preceding_text": "",
+                        "following_text": "図る",
+                        "candidates": [{"id": "c0", "text": "体重を"}, {"id": "c1", "text": "滞留を"}],
+                    },
+                    {
+                        "id": "s1",
+                        "read": "はかる",
+                        "preceding_text": "体重を",
+                        "following_text": "",
+                        "candidates": [
+                            {"id": "c0", "text": "図る"},
+                            {"id": "c1", "text": "測る"},
+                            {"id": "c2", "text": "量る"},
+                            {"id": "c3", "text": "計る"},
+                        ],
+                    },
+                ],
+            }
+            resp2 = ranker.rank_realtime_batch(taiju)
+            assert resp2["segments"][-1]["winner_id"] == "c2"
+            assert resp2["segments"][-1]["confidence"] >= 0.65
+        finally:
+            ranker.candidate_store.close()
