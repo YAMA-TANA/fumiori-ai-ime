@@ -378,7 +378,8 @@ bool BuildBatchPayload(
 
   *request_id = NextRequestId();
   // Older rankers echo the request ID and omit the optional score gap.
-  if (std::strcmp(inference_trigger, "explicit") == 0) {
+  if (std::strcmp(inference_trigger, "explicit") == 0 ||
+      std::strcmp(inference_trigger, "realtime") == 0) {
     request_id->insert(0, "focus-");
   }
   allowed->clear();

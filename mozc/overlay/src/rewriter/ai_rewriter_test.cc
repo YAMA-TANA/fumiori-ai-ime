@@ -325,7 +325,7 @@ TEST(AiRewriterTest, RealtimeConversionSkipsAiRanker) {
   EXPECT_EQ(segments.segment(0).candidate(1).value, "鼻");
 }
 
-TEST(AiRewriterTest, PredictorRealtimeMarkerUsesCacheOnlyRealtimeRanking) {
+TEST(AiRewriterTest, PredictorRealtimeMarkerUsesSharedRankingProtocol) {
   commands::Context context;
   context.set_preceding_text("彼の顔の");
   ConversionRequest::Options options;
@@ -354,6 +354,8 @@ TEST(AiRewriterTest, PredictorRealtimeMarkerUsesCacheOnlyRealtimeRanking) {
   EXPECT_TRUE(rewriter.Rewrite(request, &segments));
   EXPECT_EQ(segments.segment(0).candidate(0).value, "鼻");
   ASSERT_EQ(server.requests().size(), 1);
+  EXPECT_NE(server.requests()[0].find("\"request_id\":\"focus-"),
+            std::string::npos);
 }
 
 TEST(AiRewriterTest, ResizedSegmentsPreserveHumanBoundaryAdjustment) {

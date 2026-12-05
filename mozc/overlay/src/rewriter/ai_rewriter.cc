@@ -36,7 +36,10 @@ struct LiveRankJob {
   std::wstring pipe_name;
   std::shared_ptr<std::atomic<bool>> ready =
       std::make_shared<std::atomic<bool>>(false);
-  std::vector<BatchSegmentResult> results;
+  std::unique_ptr<Segments> ranked_segments;
+  std::vector<size_t> indices;
+  std::string preceding_text;
+  std::string trailing_text;
 };
 }  // namespace ai_ranker
 
@@ -61,6 +64,12 @@ AiRewriter::AiRewriter(const dictionary::DictionaryInterface* dictionary,
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+bool RankPreparedBatch(const std::wstring& pipe_name, bool live,
+                       const std::vector<ai_ranker::BatchSegmentInput>& batch,
+                       const std::vector<size_t>& batch_segment_indices,
+                       const std::string& preceding_text,
+                       const std::string& trailing_text, Segments* segments);
 
 // The converter owns the current revision. The queue holds weak references
 // so keystrokes that supersede a waiting revision discard its work.
@@ -97,8 +106,11 @@ class LiveRankWorker {
         queue_.pop_front();
       }
       if (!job) continue;
-      ai_ranker::Client client(job->pipe_name);
-      client.RankRealtimeBatch(job->input, 3000, &job->results);
+      // Same ranking and retry policy as Space, on a private snapshot.
+      // The worker never accesses the mutable editor composition.
+      RankPreparedBatch(job->pipe_name, true, job->input, job->indices,
+                        job->preceding_text, job->trailing_text,
+                        job->ranked_segments.get());
       job->ready->store(true);
     }
   }
@@ -937,6 +949,82 @@ bool ApplyBatchOrder(converter::Segment* segment,
   return ApplySelectedPermutation(segment, order, SelectDistinctCandidateSurfaces(*segment));
 }
 
+bool RankPreparedBatch(const std::wstring& pipe_name, bool live,
+                       const std::vector<ai_ranker::BatchSegmentInput>& batch,
+                       const std::vector<size_t>& batch_segment_indices,
+                       const std::string& preceding_text,
+                       const std::string& trailing_text, Segments* segments) {
+  const auto deadline = Clock::now() +
+      std::chrono::milliseconds(ai_ranker::kDefaultTimeoutMs);
+  ai_ranker::Client client(pipe_name);
+  auto rank = [&](const std::vector<ai_ranker::BatchSegmentInput>& input,
+                  std::vector<ai_ranker::BatchSegmentResult>* output) {
+    const int budget = RemainingBudgetMs(deadline);
+    if (budget <= 0) return false;
+    // Keep realtime transport/telemetry separate, not the ranking policy.
+    return live ? client.RankRealtimeBatch(input, budget, output)
+                : client.RankBatch(input, budget, output);
+  };
+  std::vector<ai_ranker::BatchSegmentResult> initial_results;
+  if (!rank(batch, &initial_results)) {
+    return false;
+  }
+
+  std::vector<size_t> retry_indices;
+  retry_indices.reserve(batch.size());
+  bool any_reordered = false;
+  for (size_t batch_index = 0; batch_index < batch.size(); ++batch_index) {
+    const auto result_it = std::find_if(
+        initial_results.begin(), initial_results.end(), [&](const auto& result) {
+          return result.id == batch[batch_index].id;
+        });
+    auto* segment = segments->mutable_conversion_segment(batch_segment_indices[batch_index]);
+    if (result_it != initial_results.end()) {
+      segment->set_correction_score_gap(result_it->score_gap);
+    }
+    if (result_it == initial_results.end() || result_it->confidence < kBatchHighConfidence) {
+      retry_indices.push_back(batch_index);
+      continue;
+    }
+    any_reordered =
+        ApplyBatchOrder(segment, *result_it, kBatchHighConfidence) || any_reordered;
+  }
+
+  // Only uncertain segments pay for a second pass.  They are rebuilt in
+  // composition order so each later retry can see earlier winners.
+  for (const size_t batch_index : retry_indices) {
+    const size_t segment_index = batch_segment_indices[batch_index];
+    converter::Segment* segment =
+        segments->mutable_conversion_segment(segment_index);
+    if (segment == nullptr) continue;
+    const std::vector<size_t> selected_indices =
+        SelectDistinctCandidateSurfaces(*segment);
+    if (selected_indices.size() < 2) continue;
+    const std::vector<ai_ranker::BatchSegmentInput> retry = {
+        BuildBatchSegmentInput(*segments, segment_index, preceding_text,
+                               trailing_text)};
+    std::vector<ai_ranker::BatchSegmentResult> retry_results;
+    if (rank(retry, &retry_results) &&
+        retry_results.size() == 1) {
+      if (retry_results[0].score_gap) {
+        segment->set_correction_score_gap(retry_results[0].score_gap);
+      }
+      any_reordered =
+          ApplyBatchOrder(segment, retry_results[0], kRetryMinimumConfidence) || any_reordered;
+    } else {
+      const auto initial = std::find_if(
+          initial_results.begin(), initial_results.end(),
+          [&](const auto& result) { return result.id == batch[batch_index].id; });
+      if (initial != initial_results.end()) {
+        any_reordered =
+            ApplyBatchOrder(segment, *initial, kBatchHighConfidence) || any_reordered;
+      }
+    }
+  }
+
+  return any_reordered;
+}
+
 }  // namespace
 
 int AiRewriter::capability(const ConversionRequest& request) const {
@@ -996,11 +1084,8 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
       request.composer().GetInputMode() == transliteration::HIRAGANA &&
       request.composer().GetCursor() == request.composer().GetLength()) {
     const size_t count = segments->conversion_segments_size();
-    // A live keystroke can only change the tail. On Space the rest of the
-    // composition is also eligible for correction candidates.
-    const size_t from = request.options().used_in_predictor_realtime_conversion
-                            ? count - 1 : 0;
-    for (size_t index = from; index < count; ++index) {
+    // Candidate preparation is identical for live and explicit conversion.
+    for (size_t index = 0; index < count; ++index) {
       auto* segment = segments->mutable_conversion_segment(index);
       const std::string raw = RawAsciiForSegment(*segments, index, request.composer());
       if (dictionary_ != nullptr && flags.typo_correction) {
@@ -1013,85 +1098,9 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
     }
   }
 
-  if (request.options().used_in_predictor_realtime_conversion &&
-      request.options().skip_slow_rewriters) {
-    std::string live_preceding(request.context().preceding_text());
-    if (live_preceding.empty()) {
-      live_preceding = segments->history_value();
-    }
-    const std::string live_following(request.context().following_text());
-    std::vector<ai_ranker::BatchSegmentInput> live_batch;
-    std::vector<size_t> live_indices;
-    live_batch.reserve(segments->conversion_segments_size());
-    live_indices.reserve(segments->conversion_segments_size());
-    for (size_t index = 0; index < segments->conversion_segments_size();
-         ++index) {
-      const converter::Segment& segment = segments->conversion_segment(index);
-      if (!IsRerankableSegment(segment) || segment.candidates_size() < 2) {
-        continue;
-      }
-      // Avoid mid-keystroke flicker on 1-char readings. Learned Mozc
-      // candidates still need context-aware reranking when the sentence changes.
-      if (Util::CharsLen(segment.key()) <= 1) {
-        continue;
-      }
-      live_batch.push_back(
-          BuildBatchSegmentInput(*segments, index, live_preceding,
-                                 live_following, &request.composer()));
-      live_indices.push_back(index);
-    }
-    if (live_batch.empty()) return user_dict_applied;
-    constexpr size_t kMaxBatchSegs = 24;
-    if (live_batch.size() > kMaxBatchSegs) {
-      const size_t drop = live_batch.size() - kMaxBatchSegs;
-      live_batch.erase(live_batch.begin(), live_batch.begin() + drop);
-      live_indices.erase(live_indices.begin(), live_indices.begin() + drop);
-    }
-
-    std::vector<ai_ranker::BatchSegmentResult> live_results;
-    if (auto* state = request.options().fumiori_live_rank; state != nullptr) {
-      if (!state->job) {
-        auto job = std::make_shared<ai_ranker::LiveRankJob>();
-        job->input = std::move(live_batch);
-        job->pipe_name = pipe_name_;
-        state->ready = job->ready;
-        state->job = job;
-        static LiveRankWorker worker;
-        worker.Enqueue(job);
-        return user_dict_applied;
-      }
-      if (!state->ready->load() || state->job->input != live_batch) {
-        return user_dict_applied;
-      }
-      live_results = state->job->results;
-    } else {
-      ai_ranker::Client client(pipe_name_);
-      if (!client.RankRealtimeBatch(live_batch, 400, &live_results)) {
-        return user_dict_applied;
-      }
-    }
-    bool live_reordered = false;
-    for (size_t batch_index = 0; batch_index < live_batch.size();
-         ++batch_index) {
-      const auto result_it = std::find_if(
-          live_results.begin(), live_results.end(),
-          [&](const auto& result) {
-            return result.id == live_batch[batch_index].id;
-          });
-      if (result_it == live_results.end()) continue;
-      const size_t segment_index = live_indices[batch_index];
-      live_reordered =
-          ApplyWinner(segments->mutable_conversion_segment(segment_index),
-                      *result_it, kBatchHighConfidence) ||
-          live_reordered;
-    }
-    if (auto* state = request.options().fumiori_live_rank; state != nullptr) {
-      state->adopted |= live_reordered;
-    }
-    return live_reordered || user_dict_applied;
-  }
-
-  if (request.options().skip_slow_rewriters) {
+  const bool live = request.options().used_in_predictor_realtime_conversion &&
+                    request.options().skip_slow_rewriters;
+  if (request.options().skip_slow_rewriters && !live) {
     return user_dict_applied;
   }
 
@@ -1136,7 +1145,7 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
   // whole-phrase surfaces, or modeless width/ASCII alternatives provide real
   // signals even when the host application exposes no surrounding document
   // text.
-  if (preceding_text.empty() &&
+  if (!live && preceding_text.empty() &&
       !has_in_composition_context && !has_internal_phrase_context) {
     return user_dict_applied;
   }
@@ -1152,9 +1161,6 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
     return user_dict_applied;
   }
 
-  const Clock::time_point deadline =
-      Clock::now() + std::chrono::milliseconds(ai_ranker::kDefaultTimeoutMs);
-  ai_ranker::Client client(pipe_name_);
   std::vector<ai_ranker::BatchSegmentInput> batch;
   std::vector<size_t> batch_segment_indices;
   batch.reserve(rerankable_segments);
@@ -1188,64 +1194,57 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
                                 batch_segment_indices.begin() + drop);
   }
 
-  std::vector<ai_ranker::BatchSegmentResult> initial_results;
-  if (!client.RankBatch(batch, RemainingBudgetMs(deadline), &initial_results)) {
-    return user_dict_applied;
-  }
-
-  std::vector<size_t> retry_indices;
-  retry_indices.reserve(batch.size());
-  bool any_reordered = false;
-  for (size_t batch_index = 0; batch_index < batch.size(); ++batch_index) {
-    const auto result_it = std::find_if(
-        initial_results.begin(), initial_results.end(), [&](const auto& result) {
-          return result.id == batch[batch_index].id;
-        });
-    auto* segment = segments->mutable_conversion_segment(batch_segment_indices[batch_index]);
-    if (result_it != initial_results.end()) {
-      segment->set_correction_score_gap(result_it->score_gap);
-    }
-    if (result_it == initial_results.end() || result_it->confidence < kBatchHighConfidence) {
-      retry_indices.push_back(batch_index);
-      continue;
-    }
-    any_reordered =
-        ApplyBatchOrder(segment, *result_it, kBatchHighConfidence) || any_reordered;
-  }
-
-  // Only uncertain segments pay for a second pass.  They are rebuilt in
-  // composition order so each later retry can see earlier winners.
-  for (const size_t batch_index : retry_indices) {
-    const size_t segment_index = batch_segment_indices[batch_index];
-    converter::Segment* segment =
-        segments->mutable_conversion_segment(segment_index);
-    if (segment == nullptr) continue;
-    const std::vector<size_t> selected_indices =
-        SelectDistinctCandidateSurfaces(*segment);
-    if (selected_indices.size() < 2) continue;
-    const std::vector<ai_ranker::BatchSegmentInput> retry = {
-        BuildBatchSegmentInput(*segments, segment_index, preceding_text,
-                               trailing_text)};
-    std::vector<ai_ranker::BatchSegmentResult> retry_results;
-    if (client.RankBatch(retry, RemainingBudgetMs(deadline), &retry_results) &&
-        retry_results.size() == 1) {
-      if (retry_results[0].score_gap) {
-        segment->set_correction_score_gap(retry_results[0].score_gap);
+  if (live) {
+    if (auto* state = request.options().fumiori_live_rank; state != nullptr) {
+      if (!state->job) {
+        auto job = std::make_shared<ai_ranker::LiveRankJob>();
+        job->input = std::move(batch);
+        job->indices = std::move(batch_segment_indices);
+        job->preceding_text = preceding_text;
+        job->trailing_text = trailing_text;
+        job->pipe_name = pipe_name_;
+        job->ranked_segments = std::make_unique<Segments>(*segments);
+        state->ready = job->ready;
+        state->job = job;
+        static LiveRankWorker worker;
+        worker.Enqueue(job);
+        return user_dict_applied;
       }
-      any_reordered =
-          ApplyBatchOrder(segment, retry_results[0], kRetryMinimumConfidence) || any_reordered;
-    } else {
-      const auto initial = std::find_if(
-          initial_results.begin(), initial_results.end(),
-          [&](const auto& result) { return result.id == batch[batch_index].id; });
-      if (initial != initial_results.end()) {
-        any_reordered =
-            ApplyBatchOrder(segment, *initial, kBatchHighConfidence) || any_reordered;
+      if (!state->ready->load() || state->job->input != batch ||
+          state->job->indices != batch_segment_indices) {
+        return user_dict_applied;
       }
+      // Apply only the validated winner from the snapshot. Keep the current
+      // decoder's other candidates, attributes and history intact.
+      bool changed = false;
+      for (size_t i = 0; i < batch.size(); ++i) {
+        const size_t index = batch_segment_indices[i];
+        auto* segment = segments->mutable_conversion_segment(index);
+        const auto& ranked = state->job->ranked_segments->conversion_segment(index);
+        if (!IsRerankableSegment(*segment) || ranked.candidates_size() == 0) continue;
+        const auto& winner = ranked.candidate(0);
+        if (winner.value == segment->candidate(0).value) continue;
+        for (const auto& candidate : batch[i].candidates) {
+          size_t candidate_index = 0;
+          if (candidate.surface != winner.value ||
+              !ParseCandidateId(candidate.id, segment->candidates_size(),
+                                &candidate_index)) continue;
+          if ((segment->candidate(candidate_index).attributes &
+               converter::Attribute::TYPING_CORRECTION) &&
+              !fumiori::GetInputSettings().typo_auto_commit_live) break;
+          segment->move_candidate(static_cast<int>(candidate_index), 0);
+          MarkRerankedCandidate(segment->mutable_candidate(0));
+          changed = true;
+          break;
+        }
+      }
+      state->adopted |= changed;
+      return changed || user_dict_applied;
     }
   }
-
-  return any_reordered || user_dict_applied;
+  return RankPreparedBatch(pipe_name_, live, batch, batch_segment_indices,
+                           preceding_text, trailing_text, segments) ||
+         user_dict_applied;
 }
 
 void AiRewriter::Finish(const ConversionRequest& request,
