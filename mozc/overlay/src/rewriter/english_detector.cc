@@ -1,4 +1,5 @@
 #include "rewriter/english_detector.h"
+#include <initializer_list>
 
 #include <algorithm>
 #include <array>
@@ -25,6 +26,7 @@ constexpr std::array<std::string_view, 16> kTitleExceptions = {
     "in", "of", "on", "or", "the", "to", "via", "with"};
 constexpr std::pair<std::string_view, std::string_view> kEnglishNames[] = {
     {"api", "API"}, {"cpu", "CPU"}, {"github", "GitHub"}, {"gpu", "GPU"},
+    {"ime", "IME"},
     {"css", "CSS"}, {"csv", "CSV"}, {"docker", "Docker"}, {"excel", "Excel"},
     {"directml", "DirectML"}, {"onnx", "ONNX"}, {"git", "Git"},
     {"chatgpt", "ChatGPT"}, {"npm", "npm"}, {"ssh", "SSH"}, {"ram", "RAM"},
@@ -302,6 +304,12 @@ EnglishPhrase AnalyzeEnglishPhrase(std::string_view raw, bool spelling,
     if (IsLiteralEnglish(raw)) return {std::string(raw), std::string_view::npos, false, true};
     if (!IsWordInput(raw)) return {};
     const std::string lower = Lower(raw);
+    // Explicit capitalization is evidence; lowercase ai/make/take still
+    // compete with Japanese rather than becoming unconditional English names.
+    if (raw == "AI" || raw == "UI") return {std::string(raw)};
+    if (raw == "Make" || raw == "MAKE" || raw == "Take" || raw == "TAKE") {
+      return {std::string(raw)};
+    }
     const auto exact = MatchCompactEnglish(lower, spelling);
     if (!exact.value.empty()) {
       return {std::string(exact.value), std::string_view::npos, exact.corrected};
@@ -468,12 +476,47 @@ std::vector<EnglishSpan> FindMixedEnglishSpans(std::string_view raw) {
     const std::string_view remaining = std::string_view(lower).substr(pos);
     std::string name;
     size_t length = 0;
+    const auto left = std::string_view(lower).substr(0, pos);
+    // A valid Japanese reading is not enough to decide English. Only strong,
+    // local technical evidence (or explicit case) makes these raw spans fixed.
+    const auto starts_any = [](std::string_view input,
+                               std::initializer_list<std::string_view> options) {
+      return std::any_of(options.begin(), options.end(),
+                         [&](auto option) { return input.starts_with(option); });
+    };
+    for (const auto word : {std::string_view("ai"), std::string_view("ui"),
+                            std::string_view("make"), std::string_view("take")}) {
+      if (!remaining.starts_with(word)) continue;
+      const auto tail = remaining.substr(word.size());
+      const auto typed = raw.substr(pos, word.size());
+      const bool explicit_case = typed == "AI" || typed == "UI" ||
+                                 typed == "Make" || typed == "MAKE" ||
+                                 typed == "Take" || typed == "TAKE";
+      const bool technical =
+          (word == "ai" && (starts_any(tail, {"moderu", "ejento", "asistanto",
+               "chatto", "kaihatu", "kaihatsu", "seisei", "dounyuu", "woseisei",
+               "wokaihatu", "wokaihatsu"}) || left.ends_with("seisei"))) ||
+          (word == "ui" && starts_any(tail, {"dezain", "sekkei", "konponento"})) ||
+          (word == "make" && (starts_any(tail, {"komando", "fairu", "file"}) ||
+               left.ends_with("birudono") || left.ends_with("komandono")));
+      if (!technical && !(explicit_case && right_boundary(tail, true))) continue;
+      length = word.size();
+      name = word == "ai" ? "AI" : word == "ui" ? "UI" : std::string(typed);
+    }
     for (const auto& [spelling, value] : kEnglishNames) {
       const size_t match = remaining.starts_with(spelling) ? spelling.size()
                          : value.find(' ') != std::string_view::npos &&
                                    StartsWithFolded(remaining, value) ? value.size() : 0;
       if (match <= length) continue;
       const auto tail = remaining.substr(match);
+      // ime can also occur inside Japanese romaji (e.g. kaime). At an
+      // interior lowercase boundary require a nearby technical clue.
+      if (spelling == "ime" && pos != 0 && IsLetter(lower[pos - 1]) &&
+          raw.substr(pos, match) == "ime" &&
+          !left.ends_with("nihongo") && !left.ends_with("atarashii") &&
+          !left.ends_with("ai") && !left.ends_with("windows") &&
+          !starts_any(tail, {"no", "wokaihatu", "wokaihatsu", "wotukau", "wotsukau",
+                            "wotukuru", "wotsukuru", "wodounyuu"})) continue;
       if (!right_boundary(tail, true)) continue;
       // Do not split a longer intact English word such as officework.
       if (!tail.empty() && IsLetter(tail.front()) &&

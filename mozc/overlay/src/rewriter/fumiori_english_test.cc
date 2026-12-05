@@ -71,6 +71,32 @@ TEST(FumioriEnglishTest, FindsIndependentEnglishSpansInJapanese) {
   EXPECT_TRUE(FindMixedEnglishSpans("python").empty());
 }
 
+TEST(FumioriEnglishTest, AmbiguousShortEnglishNeedsLocalEvidence) {
+  EXPECT_TRUE(AnalyzeEnglishPhrase("ai", true, false).value.empty());
+  EXPECT_TRUE(AnalyzeEnglishPhrase("make", true, false).value.empty());
+  EXPECT_EQ(AnalyzeEnglishPhrase("AI", true, false).value, "AI");
+  EXPECT_EQ(AnalyzeEnglishPhrase("ime", true, false).value, "IME");
+  for (const auto [raw, expected] :
+       {std::pair<std::string_view, std::string_view>{"aimoderuwotsukau", "AI"},
+        {"nihongoimewotsukau", "IME"},
+        {"makekomandowotsukau", "make"}, {"AIwotsukau", "AI"},
+        {"aiwoshinjiru", ""}, {"makenai", ""}, {"takewokiru", ""},
+        {"nikaimedesu", ""}}) {
+    SCOPED_TRACE(raw);
+    const auto spans = FindMixedEnglishSpans(raw);
+    if (expected.empty()) {
+      EXPECT_TRUE(std::none_of(spans.begin(), spans.end(), [](const auto& span) {
+        return span.value == "AI" || span.value == "IME" ||
+               span.value == "make" || span.value == "take";
+      }));
+    } else {
+      EXPECT_TRUE(std::any_of(spans.begin(), spans.end(), [&](const auto& span) {
+        return span.value == expected;
+      }));
+    }
+  }
+}
+
 TEST(FumioriEnglishTest, MixedTechnicalWordsAndShortAcronyms) {
   for (const auto [raw, expected] :
        {std::pair<std::string_view, std::string_view>{"kinouGitHubni", "GitHub"},

@@ -696,12 +696,13 @@ bool AddAmbiguousLatinCandidate(std::string raw, converter::Segment* segment) {
   std::string lower = raw;
   Util::LowerString(&lower);
   constexpr std::string_view kAlternatives[] = {
-      "ai", "ui", "app", "make", "take", "code", "data", "log", "run", "test",
+      "ai", "ui", "ime", "app", "make", "take", "code", "data", "log", "run", "test",
   };
   if (std::find(std::begin(kAlternatives), std::end(kAlternatives), lower) ==
       std::end(kAlternatives)) return false;
   if (lower == "ai") raw = "AI";
   if (lower == "ui") raw = "UI";
+  if (lower == "ime") raw = "IME";
   for (const auto* candidate : segment->candidates()) {
     if (candidate->value == raw) return false;
   }
@@ -996,14 +997,15 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
       request.composer().GetInputMode() == transliteration::HIRAGANA &&
       request.composer().GetCursor() == request.composer().GetLength()) {
     const size_t count = segments->conversion_segments_size();
-    // A live keystroke can only change the tail. On Space the rest of the
-    // composition is also eligible for correction candidates.
+    // A later word can disambiguate an earlier English homophone. Generate
+    // cheap Latin alternatives for all segments; expensive typo search stays
+    // tail-only on live input.
     const size_t from = request.options().used_in_predictor_realtime_conversion
                             ? count - 1 : 0;
-    for (size_t index = from; index < count; ++index) {
+    for (size_t index = add_latin ? 0 : from; index < count; ++index) {
       auto* segment = segments->mutable_conversion_segment(index);
       const std::string raw = RawAsciiForSegment(*segments, index, request.composer());
-      if (dictionary_ != nullptr && flags.typo_correction) {
+      if (index >= from && dictionary_ != nullptr && flags.typo_correction) {
         user_dict_applied |= fumiori::AddJapaneseTypingCorrections(
             raw, segment->key(), *dictionary_, flags.typo_auto_commit_live, segment);
       }
