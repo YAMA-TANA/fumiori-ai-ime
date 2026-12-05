@@ -371,7 +371,10 @@ class ResponseCache:
     @staticmethod
     def _key(request: Dict[str, Any]) -> str:
         value = dict(request)
-        value.pop("request_id", None)
+        request_id = str(value.pop("request_id", ""))
+        # Focus clients request candidate order/score gap in the response.
+        # Never let a legacy response without that information poison the cache.
+        value["_focus_response"] = request_id.startswith("focus-")
         return json.dumps(
             value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         )
@@ -524,6 +527,15 @@ def process_line(line: bytes, ranker: Any) -> Optional[bytes]:
                             for segment in req_val["segments"]
                         ],
                     }
+            elif trigger == "realtime" and req_val["request_id"].startswith("focus-"):
+                # Current Mozc uses the explicit ranking policy for both modes.
+                # Preserve the realtime wire trigger for nonblocking UI/IPC,
+                # but share the explicit response cache and acceptance policy.
+                explicit = {**req_val, "inference_trigger": "explicit"}
+                if hasattr(ranker, "rank_batch"):
+                    response = ranker.rank_batch(explicit)
+                else:
+                    response = _compact_batch_fallback(explicit, ranker)
             elif trigger == "realtime":
                 if hasattr(ranker, "rank_realtime_batch"):
                     response = ranker.rank_realtime_batch(req_val)
