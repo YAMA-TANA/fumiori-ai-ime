@@ -16,7 +16,7 @@ if not exist "%FUMIORI_MSI%" (
   if errorlevel 1 goto :failed
 )
 
-powershell.exe -NoProfile -Command "$ErrorActionPreference='Stop'; $entry = @(Get-Content -LiteralPath $env:FUMIORI_SUMS | Where-Object { ($_ -split '\s+',2)[1] -eq $env:FUMIORI_ASSET }); if ($entry.Count -ne 1) { throw 'MSI checksum entry is missing or duplicated.' }; $expected = ($entry[0] -split '\s+',2)[0]; if ($expected -notmatch '^[0-9a-fA-F]{64}$' -or (Get-FileHash -LiteralPath $env:FUMIORI_MSI -Algorithm SHA256).Hash -ne $expected) { throw 'MSI checksum mismatch.' }"
+powershell.exe -NoProfile -Command "$ErrorActionPreference='Stop'; $entry = @([IO.File]::ReadAllLines($env:FUMIORI_SUMS) | Where-Object { ($_ -split '\s+',2)[1] -eq $env:FUMIORI_ASSET }); if ($entry.Count -ne 1) { throw 'MSI checksum entry is missing or duplicated.' }; $expected = ($entry[0] -split '\s+',2)[0]; $file = [IO.File]::OpenRead($env:FUMIORI_MSI); $sha = [Security.Cryptography.SHA256]::Create(); try { $actual = [BitConverter]::ToString($sha.ComputeHash($file)).Replace('-','') } finally { $file.Dispose(); $sha.Dispose() }; if ($actual -ne $expected) { throw 'MSI checksum mismatch.' }"
 if errorlevel 1 goto :failed
 echo Fumiori AI IME 2.4.9 package checksum verified.
 if /I "%~1"=="--verify-only" exit /b 0
