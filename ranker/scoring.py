@@ -963,11 +963,12 @@ _SEAMLESS_ENGLISH_CONTEXTUAL = {
 _ENGLISH_COMPOUND_HEADS = {
     "ai": ("モデル", "エージェント", "アシスタント", "チャット", "研究", "開発", "生成", "搭載", "導入"),
     "ui": ("デザイン", "コンポーネント", "設計"),
+    "make": ("コマンド", "ファイル", "file", "を実行", "でビルド"),
 }
 _ENGLISH_COMPOUND_PREFIXES = {
     "ai": ("生成", "対話型", "人間ではなく", "人間の代わりに"),
     "ui": ("新しい画面の",),
-    "make": ("コマンドの", "ビルドの"),
+    "make": ("コマンドの", "ビルドの", "ビルドには"),
 }
 
 _ENGLISH_LETTER_READINGS = {
@@ -989,6 +990,8 @@ def contextual_english_evidence(text: str, prefix: str, suffix: str) -> float:
     right = suffix.lstrip()
     if word == "ai" and (left.endswith(("家族への", "人間の", "母の", "父の")) or
                          right.startswith(("さん", "ちゃん", "くん"))):
+        return -1.0
+    if word == "make" and right.startswith(("ない", "た", "て", "る", "そう", "ました", "を認め")):
         return -1.0
     if left.endswith(_ENGLISH_COMPOUND_PREFIXES.get(word, ())):
         return 1.0

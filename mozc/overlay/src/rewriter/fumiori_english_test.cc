@@ -1,5 +1,7 @@
 #include "rewriter/english_detector.h"
 
+#include <algorithm>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -67,6 +69,63 @@ TEST(FumioriEnglishTest, FindsIndependentEnglishSpansInJapanese) {
   EXPECT_TRUE(FindMixedEnglishSpans("aishiteimasu").empty());
   EXPECT_TRUE(FindMixedEnglishSpans("visual studio code").empty());
   EXPECT_TRUE(FindMixedEnglishSpans("python").empty());
+}
+
+TEST(FumioriEnglishTest, AmbiguousShortEnglishNeedsLocalEvidence) {
+  EXPECT_TRUE(AnalyzeEnglishPhrase("ai", true, false).value.empty());
+  EXPECT_TRUE(AnalyzeEnglishPhrase("make", true, false).value.empty());
+  EXPECT_EQ(AnalyzeEnglishPhrase("AI", true, false).value, "AI");
+  EXPECT_EQ(AnalyzeEnglishPhrase("ime", true, false).value, "IME");
+  for (const auto [raw, expected] :
+       {std::pair<std::string_view, std::string_view>{"aimoderuwotsukau", "AI"},
+        {"nihongoimewotsukau", "IME"},
+        {"makekomandowotsukau", "make"}, {"AIwotsukau", "AI"},
+        {"aiwoshinjiru", ""}, {"makenai", ""}, {"takewokiru", ""},
+        {"nikaimedesu", ""}}) {
+    SCOPED_TRACE(raw);
+    const auto spans = FindMixedEnglishSpans(raw);
+    if (expected.empty()) {
+      EXPECT_TRUE(std::none_of(spans.begin(), spans.end(), [](const auto& span) {
+        return span.value == "AI" || span.value == "IME" ||
+               span.value == "make" || span.value == "take";
+      }));
+    } else {
+      EXPECT_TRUE(std::any_of(spans.begin(), spans.end(), [&](const auto& span) {
+        return span.value == expected;
+      }));
+    }
+  }
+}
+
+TEST(FumioriEnglishTest, MixedTechnicalWordsAndShortAcronyms) {
+  for (const auto [raw, expected] :
+       {std::pair<std::string_view, std::string_view>{"kinouGitHubni", "GitHub"},
+        {"cpuyorimodirectmlnohougaosoi", "CPU"},
+        {"windowsmukenobuildwo", "Windows"},
+        {"github actionsdewindowsmuke", "GitHub Actions"},
+        {"githubnipushshita", "push"},
+        {"python", ""}}) {
+    SCOPED_TRACE(raw);
+    const auto spans = FindMixedEnglishSpans(raw);
+    if (expected.empty()) {
+      EXPECT_TRUE(spans.empty());
+    } else {
+      EXPECT_TRUE(std::any_of(spans.begin(), spans.end(), [&](const auto& span) {
+        return span.value == expected;
+      }));
+    }
+  }
+  for (const std::string_view raw : {"konnichiwa", "kinouhaamegafutta",
+                                     "ashitahayasumidesu", "shippaishita"}) {
+    EXPECT_TRUE(FindMixedEnglishSpans(raw).empty()) << raw;
+  }
+  std::string long_input;
+  for (int i = 0; i < 12; ++i) long_input += "kinouhaamegafutta";
+  long_input += "githubni";
+  const auto spans = FindMixedEnglishSpans(long_input);
+  EXPECT_TRUE(std::any_of(spans.begin(), spans.end(), [](const auto& span) {
+    return span.value == "GitHub";
+  }));
 }
 
 TEST(FumioriEnglishTest, CompactEnglishUsesWordEvidenceAndPreservesIdentifiers) {

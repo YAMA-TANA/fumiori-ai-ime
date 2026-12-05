@@ -42,7 +42,76 @@ bool FillFumioriMixedConversion(const composer::Composer& composer,
   if (english.empty()) return false;
   const std::string key = composer.GetQueryForConversion();
   const size_t key_length = Util::CharsLen(key);
-  if (key_length != composer.GetLength()) return false;
+  if (key.empty()) return false;
+
+  // Romanization may consume letters on BOTH sides of an English boundary
+  // (e.g. the final b of GitHub and the following Japanese n). In that case
+  // no exact kana-coordinate split exists. Re-compose only the Japanese raw
+  // ranges in private copies, keeping the actual composer and its raw keys
+  // untouched. Use a whole-composition candidate to preserve commit offsets.
+  auto raw_fallback = [&]() {
+    if (!std::all_of(raw.begin(), raw.end(),
+                     [](unsigned char c) { return c >= 32 && c < 127; })) {
+      return false;
+    }
+    std::string best;
+    auto append_raw_japanese = [&](size_t first, size_t last) {
+      if (first == last) return;
+      composer::Composer slice = composer;
+      slice.Reset();
+      slice.SetInputMode(transliteration::HIRAGANA);
+      for (size_t i = first; i < last; ++i) {
+        slice.InsertCharacter(std::string(1, raw[i]));
+      }
+      const auto kana = slice.GetQueryForConversion();
+      if (kana.empty()) {
+        best += slice.GetStringForPreedit();
+        return;
+      }
+      auto options = request.options();
+      options.request_type = ConversionRequest::CONVERSION;
+      options.skip_slow_rewriters = true;
+      options.used_in_predictor_realtime_conversion = false;
+      const auto local = ConversionRequestBuilder().SetConversionRequestView(request)
+                             .SetComposer(slice).SetOptions(std::move(options))
+                             .SetKey(kana).Build();
+      Segments japanese = *segments;
+      if (!converter.StartConversion(local, &japanese) ||
+          japanese.conversion_segments_size() == 0) {
+        best += slice.GetStringForPreedit();
+        return;
+      }
+      std::string converted;
+      for (const Segment& segment : japanese.conversion_segments()) {
+        if (segment.candidates_size() == 0) {
+          best += slice.GetStringForPreedit();
+          return;
+        }
+        converted += segment.candidate(0).value;
+      }
+      best += converted;
+    };
+    size_t from = 0;
+    for (const auto& span : english) {
+      if (span.begin < from || span.end > raw.size()) return false;
+      append_raw_japanese(from, span.begin);
+      best += span.value;
+      from = span.end;
+    }
+    append_raw_japanese(from, raw.size());
+    if (best.empty()) return false;
+    Segments result = *segments;
+    result.InitForConvert(key);
+    auto* segment = result.mutable_conversion_segment(0);
+    AddEnglishValue(segment, best);
+    if (prediction) {
+      segment->mutable_candidate(0)->attributes |= converter::Attribute::REALTIME_TOP;
+    }
+    AddEnglishValue(segment, composer.GetStringForPreedit());
+    *segments = std::move(result);
+    return true;
+  };
+  if (key_length != composer.GetLength()) return raw_fallback();
 
   // Keep raw key spans aligned with Mozc's reading and cursor positions.
   std::vector<size_t> raw_offsets;
@@ -89,7 +158,7 @@ bool FillFumioriMixedConversion(const composer::Composer& composer,
     const auto first = key_position(span.begin);
     const auto last = key_position(span.end);
     if (!first || !last || *last <= *first || *first < start ||
-        !append_japanese(start, *first)) return false;
+        !append_japanese(start, *first)) return raw_fallback();
     auto* segment = result.add_segment();
     segment->set_key(Util::Utf8SubString(key, *first, *last - *first));
     AddEnglishValue(segment, span.value);
@@ -97,7 +166,7 @@ bool FillFumioriMixedConversion(const composer::Composer& composer,
     AddEnglishValue(segment, segment->key());
     start = *last;
   }
-  if (!append_japanese(start, key_length)) return false;
+  if (!append_japanese(start, key_length)) return raw_fallback();
 
   if (prediction) {
     std::string best;
@@ -364,6 +433,27 @@ TEST_F(FumioriInputFeatureTest, EnglishNameInsideJapaneseStaysEditable) {
   ASSERT_TRUE(SendKey("Enter", &session, &command));
   ASSERT_TRUE(command.output().has_result());
   EXPECT_NE(command.output().result().value().find("GitHub Actions"), std::string::npos);
+}
+
+TEST_F(FumioriInputFeatureTest, MixedEnglishTechnicalTermsInPreedit) {
+  for (const auto [raw, expected] :
+       {std::pair<std::string_view, std::string_view>{"githubactionsdewindowsmuke", "GitHub Actions"},
+        {"cpuyorimodirectmlnohougaosoi", "DirectML"},
+        {"pythondecodewokaitegithubnipushshita", "push"}}) {
+    SCOPED_TRACE(raw);
+    Session session(*mock_data_engine_);
+    InitSessionToPrecomposition(&session);
+    commands::Command command;
+    for (char ch : raw) {
+      InsertCharacterChars(std::string(1, ch), &session, &command);
+      ASSERT_FALSE(command.output().has_result());
+    }
+    ASSERT_TRUE(command.output().has_preedit());
+    std::string displayed;
+    for (const auto& part : command.output().preedit().segment()) displayed += part.value();
+    EXPECT_NE(displayed.find(expected), std::string::npos) << displayed;
+    EXPECT_EQ(session.context().composer().GetRawString(), raw);
+  }
 }
 
 TEST_F(FumioriInputFeatureTest, CompactEnglishAndJapaneseNamesOfferAlternatives) {
