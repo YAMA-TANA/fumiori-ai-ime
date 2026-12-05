@@ -1,16 +1,21 @@
 #include "rewriter/ai_rewriter.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -25,16 +30,85 @@
 
 namespace mozc {
 
+namespace ai_ranker {
+struct LiveRankJob {
+  std::vector<BatchSegmentInput> input;
+  std::wstring pipe_name;
+  std::shared_ptr<std::atomic<bool>> ready =
+      std::make_shared<std::atomic<bool>>(false);
+  std::vector<BatchSegmentResult> results;
+};
+}  // namespace ai_ranker
+
 AiRewriter::AiRewriter(std::wstring pipe_name)
     : AiRewriter(nullptr, std::move(pipe_name)) {}
 
 AiRewriter::AiRewriter(const dictionary::DictionaryInterface* dictionary,
                        std::wstring pipe_name)
-    : dictionary_(dictionary), pipe_name_(std::move(pipe_name)) {}
+    : dictionary_(dictionary), pipe_name_(std::move(pipe_name)) {
+#ifdef _WIN32
+  if (pipe_name_ == L"\\\\.\\pipe\\ai_ime_ranker") {
+    if (const wchar_t* override = _wgetenv(L"YAMATANA_RANKER_PIPE")) {
+      const std::wstring candidate(override);
+      if (candidate.starts_with(L"\\\\.\\pipe\\") && candidate.size() > 9) {
+        pipe_name_ = candidate;
+      }
+    }
+  }
+#endif
+}
 
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+// The converter owns the current revision. The queue holds weak references
+// so keystrokes that supersede a waiting revision discard its work.
+class LiveRankWorker {
+ public:
+  LiveRankWorker() : worker_([this] { Run(); }) {}
+  ~LiveRankWorker() {
+    {
+      std::lock_guard lock(mutex_);
+      stopping_ = true;
+    }
+    condition_.notify_one();
+    worker_.join();
+  }
+
+  void Enqueue(const std::shared_ptr<ai_ranker::LiveRankJob>& job) {
+    {
+      std::lock_guard lock(mutex_);
+      std::erase_if(queue_, [](const auto& entry) { return entry.expired(); });
+      queue_.push_back(job);
+    }
+    condition_.notify_one();
+  }
+
+ private:
+  void Run() {
+    for (;;) {
+      std::shared_ptr<ai_ranker::LiveRankJob> job;
+      {
+        std::unique_lock lock(mutex_);
+        condition_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
+        if (stopping_) return;
+        job = queue_.front().lock();
+        queue_.pop_front();
+      }
+      if (!job) continue;
+      ai_ranker::Client client(job->pipe_name);
+      client.RankRealtimeBatch(job->input, 3000, &job->results);
+      job->ready->store(true);
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable condition_;
+  std::deque<std::weak_ptr<ai_ranker::LiveRankJob>> queue_;
+  bool stopping_ = false;
+  std::thread worker_;
+};
 
 constexpr size_t kMaxAiCandidateSurfaceLimit = 10;
 constexpr size_t kNormalCandidateSurfaceLimit = 9;
@@ -681,60 +755,6 @@ ai_ranker::BatchSegmentInput BuildBatchSegmentInput(
   return result;
 }
 
-std::vector<ai_ranker::BatchSegmentInput> BuildPrefetchBatch(
-    const Segments& segments, absl::string_view document_prefix,
-    absl::string_view document_suffix) {
-  std::vector<ai_ranker::BatchSegmentInput> batch;
-  batch.reserve(segments.conversion_segments_size());
-  for (size_t index = 0; index < segments.conversion_segments_size(); ++index) {
-    ai_ranker::BatchSegmentInput input = BuildBatchSegmentInput(
-        segments, index, document_prefix, document_suffix);
-    // The prefetch wire format reuses the batch schema.  The server computes
-    // the context vector and warms candidate embeddings, but does not rank or
-    // reorder anything; Space can then perform dot products only.
-    batch.push_back(std::move(input));
-  }
-  return batch;
-}
-
-std::string CommittedConversionValue(const Segments& segments) {
-  std::string value;
-  for (const converter::Segment& segment : segments.conversion_segments()) {
-    if (segment.candidates_size() == 0) continue;
-    value.append(segment.candidate(0).value);
-  }
-  return value;
-}
-
-std::string ContextAfterCommit(const ConversionRequest& request,
-                               const Segments& segments) {
-  std::string preceding(request.context().preceding_text());
-  if (preceding.empty()) {
-    // Mozc often supplies the previous commits only as history segments.
-    // Rewrite() uses this same fallback for the next Space request.
-    preceding = segments.history_value();
-  }
-  return AppendIfNotAlreadyAtEnd(std::move(preceding),
-                                 CommittedConversionValue(segments));
-}
-
-std::vector<ai_ranker::BatchSegmentInput> BuildNextContextPrefetchBatch(
-    const ConversionRequest& request, const Segments& segments) {
-  const std::string committed_value = CommittedConversionValue(segments);
-  if (committed_value.empty()) return {};
-
-  std::string preceding = ContextAfterCommit(request, segments);
-  std::string following(request.context().following_text());
-
-  // The context-prefetch wire format intentionally reuses the batch schema.
-  // Candidate vectors are not touched by the context-prefetch handler; this
-  // single inert candidate only satisfies the shared transport schema.
-  std::vector<ai_ranker::CandidateInput> marker_candidates = {
-      {"c0", "文脈", 1}};
-  return {{"post-commit-context", std::move(preceding),
-           std::move(following), "", std::move(marker_candidates)}};
-}
-
 std::vector<ai_ranker::BatchSegmentInput> BuildUserFeedbackBatch(
     const ConversionRequest& request, const Segments& segments) {
   std::string base_preceding(request.context().preceding_text());
@@ -771,35 +791,6 @@ std::vector<ai_ranker::BatchSegmentInput> BuildUserFeedbackBatch(
     });
   }
   return feedback;
-}
-
-std::string MakeNextContextPrefetchKey(const ConversionRequest& request,
-                                       const Segments& segments) {
-  std::string key = ContextAfterCommit(request, segments);
-  key.push_back('\0');
-  key.append(request.context().following_text().data(),
-             request.context().following_text().size());
-  return key;
-}
-
-std::string MakeCandidatePrefetchKey(const Segments& segments,
-                                     absl::string_view document_prefix,
-                                     absl::string_view document_suffix) {
-  std::string key;
-  // Candidate vectors depend only on the conversion range and candidate
-  // surfaces.  Surrounding text belongs exclusively to the context key.
-  (void)document_prefix;
-  (void)document_suffix;
-  for (const converter::Segment& segment : segments.conversion_segments()) {
-    key.push_back('\0');
-    key.append(segment.key().data(), segment.key().size());
-    for (const size_t index : SelectDistinctCandidateSurfaces(segment)) {
-      key.push_back('\0');
-      key.append(segment.candidate(index).value.data(),
-                  segment.candidate(index).value.size());
-    }
-  }
-  return key;
 }
 
 bool HasCandidateInternalPhraseContext(const converter::Segment& segment) {
@@ -949,25 +940,12 @@ bool ApplyBatchOrder(converter::Segment* segment,
 }  // namespace
 
 int AiRewriter::capability(const ConversionRequest& request) const {
-  // A realtime predictor request is the background-prefetch path only while
-  // Mozc marks it as a slow-rewriter-skipping request.  Some Mozc conversion
-  // flows keep the predictor marker on the final Space/Enter request; those
-  // requests must continue into the explicit ranking path below.
-  if (request.options().used_in_predictor_realtime_conversion &&
-      request.options().skip_slow_rewriters) {
-    // RealtimeDecoder intentionally keeps request_type=CONVERSION while it
-    // asks the actual converter for the top prediction. MergerRewriter
-    // dispatches by request_type, so returning only PREDICTION silently skips
-    // the context prefetch in the production path.
-    return RewriterInterface::CONVERSION | RewriterInterface::PREDICTION;
-  }
-  if (request.options().skip_slow_rewriters) {
+  // The realtime decoder invokes the conversion rewriters even though its
+  // result is used for prediction. Other low-cost predictor paths skip AI.
+  if (request.options().skip_slow_rewriters &&
+      !request.options().used_in_predictor_realtime_conversion) {
     return RewriterInterface::NOT_AVAILABLE;
   }
-  // Mozc's realtime conversion path can deliver the final candidate list as
-  // PREDICTION even when the user commits it with Space/Enter. The marker
-  // path above handles background prefetch; ordinary prediction requests
-  // must also reach the final cached dot-product ranking pass.
   return RewriterInterface::CONVERSION | RewriterInterface::PREDICTION;
 }
 
@@ -1037,13 +1015,6 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
 
   if (request.options().used_in_predictor_realtime_conversion &&
       request.options().skip_slow_rewriters) {
-    // Space-free live conversion + zero-miss prefetch path:
-    // Send the full conversion segments with trigger="realtime".  On a warm
-    // cache the server scores via dot-product in <1ms and returns winners that
-    // we apply immediately (no Space key needed).  On any cache miss the
-    // server asynchronously prefetches BOTH context (including multi-segment
-    // alternatives) and candidates, returning baseline immediately so typing
-    // never blocks.
     std::string live_preceding(request.context().preceding_text());
     if (live_preceding.empty()) {
       live_preceding = segments->history_value();
@@ -1081,49 +1052,26 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
       live_indices.erase(live_indices.begin(), live_indices.begin() + drop);
     }
 
-    std::string live_key = live_preceding;
-    live_key.push_back('\x1f');
-    live_key.append(live_following);
-    for (const auto& item : live_batch) {
-      live_key.push_back('\x1e');
-      live_key.append(item.reading);
-      live_key.push_back('\x1f');
-      live_key.append(item.raw_ascii);
-      for (const auto& cand : item.candidates) {
-        live_key.push_back('\x1d');
-        live_key.append(cand.value);
-      }
-    }
-
     std::vector<ai_ranker::BatchSegmentResult> live_results;
-    bool reused_cached_result = false;
-    {
-      std::lock_guard<std::mutex> lock(prefetch_mutex_);
-      if (live_key == last_realtime_request_key_ &&
-          !last_realtime_results_.empty()) {
-        live_results = last_realtime_results_;
-        reused_cached_result = true;
-      }
-    }
-    if (!reused_cached_result) {
-      ai_ranker::Client client(pipe_name_);
-      if (!client.RankRealtimeBatch(live_batch, 50, &live_results)) {
+    if (auto* state = request.options().fumiori_live_rank; state != nullptr) {
+      if (!state->job) {
+        auto job = std::make_shared<ai_ranker::LiveRankJob>();
+        job->input = std::move(live_batch);
+        job->pipe_name = pipe_name_;
+        state->ready = job->ready;
+        state->job = job;
+        static LiveRankWorker worker;
+        worker.Enqueue(job);
         return user_dict_applied;
       }
-      // Cache only settled/confident results (confidence >= 0.55) or when all
-      // segments returned non-zero confidence; a warming miss (0.50 baseline
-      // with background prefetch queued) must be retried on the next keystroke.
-      bool any_confident = false;
-      for (const auto& res : live_results) {
-        if (res.confidence >= kBatchHighConfidence) {
-          any_confident = true;
-          break;
-        }
+      if (!state->ready->load() || state->job->input != live_batch) {
+        return user_dict_applied;
       }
-      if (any_confident) {
-        std::lock_guard<std::mutex> lock(prefetch_mutex_);
-        last_realtime_request_key_ = std::move(live_key);
-        last_realtime_results_ = live_results;
+      live_results = state->job->results;
+    } else {
+      ai_ranker::Client client(pipe_name_);
+      if (!client.RankRealtimeBatch(live_batch, 400, &live_results)) {
+        return user_dict_applied;
       }
     }
     bool live_reordered = false;
@@ -1140,6 +1088,9 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
           ApplyWinner(segments->mutable_conversion_segment(segment_index),
                       *result_it, kBatchHighConfidence) ||
           live_reordered;
+    }
+    if (auto* state = request.options().fumiori_live_rank; state != nullptr) {
+      state->adopted |= live_reordered;
     }
     return live_reordered || user_dict_applied;
   }
@@ -1303,14 +1254,9 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
 
 void AiRewriter::Finish(const ConversionRequest& request,
                         const Segments& segments) const {
-  {
-    std::lock_guard<std::mutex> lock(prefetch_mutex_);
-    last_realtime_request_key_.clear();
-    last_realtime_results_.clear();
-  }
   ai_ranker::Client client(pipe_name_);
 
-  // 1. Report any explicit human correction (where the user overrode an
+  // Report any explicit human correction (where the user overrode an
   // AI-promoted candidate) so the ranker learns immediately and never
   // repeats the mistake.
   const std::vector<ai_ranker::BatchSegmentInput> feedback =
@@ -1318,23 +1264,6 @@ void AiRewriter::Finish(const ConversionRequest& request,
   if (!feedback.empty()) {
     client.SendFeedbackBatch(feedback, 25);
   }
-
-  // 2. Prefetch the newly committed context so the next conversion starts
-  // warm with zero cache misses.
-  const std::vector<ai_ranker::BatchSegmentInput> prefetch =
-      BuildNextContextPrefetchBatch(request, segments);
-  if (prefetch.empty()) return;
-
-  const std::string context_key =
-      MakeNextContextPrefetchKey(request, segments);
-  {
-    std::lock_guard<std::mutex> lock(prefetch_mutex_);
-    if (context_key == last_context_prefetch_key_) return;
-  }
-
-  if (!client.PrefetchContextBatch(prefetch, 25)) return;
-  std::lock_guard<std::mutex> lock(prefetch_mutex_);
-  last_context_prefetch_key_ = context_key;
 }
 
 }  // namespace mozc

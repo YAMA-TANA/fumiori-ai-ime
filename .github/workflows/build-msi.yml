@@ -6,11 +6,11 @@ on:
       release_label:
         description: File/release label, for example 2.0.8-beta
         required: true
-        default: 2.0.8-beta
+        default: 2.4.9-beta
       product_version:
         description: Numeric MSI ProductVersion
         required: true
-        default: 2.0.8.0
+        default: 2.4.9.0
       publish_release:
         description: Attach artifacts to a GitHub prerelease with tag v<release_label>
         type: boolean
@@ -39,9 +39,35 @@ jobs:
           bazelisk-cache: true
           disk-cache: ${{ github.workflow }}
           repository-cache: true
+      - name: Stage the verified Multi-Slot release inputs
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_LABEL: ${{ inputs.release_label }}
+        run: |
+          $model = 'build/model-2.4.7'
+          $files = @('candidate_vectors.sqlite3', 'dual-encoder-v2-70m-fp16.onnx',
+                     'proj_heads.npz', 'ranking_calibration.json', 'tokenizer.json',
+                     'dual-encoder-70m-int8.onnx')
+          $patterns = @()
+          foreach ($file in $files) { $patterns += @('--pattern', $file) }
+          gh release download "v$env:RELEASE_LABEL" --repo $env:GITHUB_REPOSITORY --dir $model @patterns
+          if ($LASTEXITCODE -ne 0) { throw 'Multi-Slot release asset download failed' }
+          foreach ($entry in Get-Content 'scripts/multislot-release-inputs.sha256') {
+            $expected, $file = $entry -split ' +', 2
+            $path = Join-Path $model $file
+            if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $expected) {
+              throw "Multi-Slot hash mismatch for $file"
+            }
+          }
+          New-Item -ItemType Directory -Force 'build/onnx-model-70m-dual-encoder' | Out-Null
+          Move-Item -LiteralPath "$model/dual-encoder-70m-int8.onnx" 'build/onnx-model-70m-dual-encoder/'
       - name: Build, test and validate unsigned MSI
         shell: pwsh
-        run: ./scripts/build-release.ps1 -ReleaseLabel '${{ inputs.release_label }}' -ProductVersion '${{ inputs.product_version }}'
+        env:
+          RELEASE_LABEL: ${{ inputs.release_label }}
+          PRODUCT_VERSION: ${{ inputs.product_version }}
+        run: ./scripts/build-release.ps1 -ReleaseLabel $env:RELEASE_LABEL -ProductVersion $env:PRODUCT_VERSION
       - name: Upload unsigned release artifact
         id: unsigned-artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -52,6 +78,7 @@ jobs:
             release/SHA256SUMS.txt
             release/install-msi.ps1
             release/Install-Yamatana-AI-IME.cmd
+            release/Install-Fumiori-*.bat
           if-no-files-found: error
           retention-days: 30
       - name: Publish unsigned prerelease
@@ -69,3 +96,4 @@ jobs:
             release/SHA256SUMS.txt
             release/install-msi.ps1
             release/Install-Yamatana-AI-IME.cmd
+            release/Install-Fumiori-*.bat

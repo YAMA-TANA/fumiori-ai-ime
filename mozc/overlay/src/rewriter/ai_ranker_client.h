@@ -20,6 +20,7 @@ struct CandidateInput {
   int original_rank = 0;
   std::string surface = {};
   bool typing_correction = false;
+  bool operator==(const CandidateInput&) const = default;
 };
 
 struct RankedCandidate {
@@ -38,6 +39,7 @@ struct BatchSegmentInput {
   std::string document_preceding_text = {};
   std::string document_following_text = {};
   std::vector<std::string> composition_readings = {};
+  bool operator==(const BatchSegmentInput&) const = default;
 };
 
 struct BatchSegmentResult {
@@ -75,9 +77,7 @@ class Client {
                  int timeout_ms,
                  std::vector<BatchSegmentResult>* results) const;
 
-  // Cache-only realtime ranking for space-free live conversion.  The server
-  // performs dot-products only when warm and asynchronously queues prefetch
-  // for any missing vectors without blocking the typing path.
+  // Realtime ranking uses the same model on cold and warm candidate caches.
   bool RankRealtimeBatch(const std::vector<BatchSegmentInput>& segments,
                          int timeout_ms,
                          std::vector<BatchSegmentResult>* results) const;

@@ -484,6 +484,39 @@ def reading_identity_penalty(
     return READING_IDENTITY_PENALTY
 
 
+def multislot_collocation_bonus(prefix: str, suffix: str, text: str) -> float:
+    """Adjust model scores for a small set of local noun and verb collocations."""
+    right_frames = (
+        ("飴を", ("なめ", "舐め")),
+        ("鼻を", ("かん", "噛ん", "かむ", "擤")),
+        ("花を", ("摘", "つむ", "つん")),
+        ("橋を", ("渡", "わた")),
+        ("箸で", ("食べ", "たべ", "つま", "掴", "つか")),
+    )
+    left_frames = (
+        (("講義に", "授業に", "決定に", "判決に", "処分に", "措置に"), "抗議"),
+        (("飴を", "キャンディーを"), "なめ"),
+        (("鼻を",), "かん"),
+        (("陰謀を", "反乱を", "謀反を"), "謀"),
+        (("体重を", "重量を", "分量を", "重さを"), "量"),
+        (("距離を", "長さを", "幅を", "高さを"), "測"),
+        (("時間を", "時刻を", "タイムを"), "計"),
+    )
+    if text == "昨日" and (not prefix or prefix.endswith(("。", "！", "？", "\n"))) and (
+        suffix.startswith(("、", "，")) and suffix.endswith(("た", "ます", "です"))
+    ):
+        return 0.60
+    for noun, verbs in right_frames:
+        if noun in text and (text.split(noun, 1)[1] + suffix).startswith(verbs):
+            return 0.60
+    for nouns, verb in left_frames:
+        if (text.startswith(verb) and prefix.endswith(nouns)) or any(
+            noun + verb in text for noun in nouns
+        ):
+            return 0.60
+    return 0.0
+
+
 def contextual_candidate_bonus(
     prefix: str, suffix: str, candidate_text: str
 ) -> float:

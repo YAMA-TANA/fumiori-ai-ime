@@ -108,7 +108,7 @@ def validate(msi_path: Path, admin_root: Path) -> None:
         "tokenizer.json",
     )
     if os.environ.get("YAMATANA_BUNDLE_MULTISLOT"):
-        required += ("dual-encoder-v2-70m-fp16.onnx", "proj_heads.npz")
+        required += ("dual-encoder-v2-70m-fp16.onnx", "proj_heads.npz", "candidate_vectors.sqlite3")
     else:
         required += ("dual-encoder-70m-fp16.onnx",)
     missing = [name for name in required if name not in names]

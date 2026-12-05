@@ -1,7 +1,9 @@
 [CmdletBinding()]
 param(
-  [string]$ProductVersion = '2.4.6.0',
-  [string]$ReleaseLabel = '2.4.6-beta',
+  [string]$ProductVersion = '2.4.9.0',
+  [string]$ReleaseLabel = '2.4.9-beta',
+  [string]$MultislotModelDirectory = $env:YAMATANA_BUNDLE_MULTISLOT,
+  [ValidateSet('cpu','gpu')][string]$CandidateBuildCompute = 'cpu',
   [switch]$SkipMozcDependencies
 )
 
@@ -14,11 +16,24 @@ try {
   # same-version runtime during a major upgrade.
   $env:YAMATANA_PRODUCT_VERSION = $ProductVersion
   $env:YAMATANA_RELEASE_LABEL = $ReleaseLabel
+  if (-not $MultislotModelDirectory) {
+    $MultislotModelDirectory = Join-Path $RepoRoot 'build\model-2.4.7'
+  }
+  $env:YAMATANA_BUNDLE_MULTISLOT = (Resolve-Path -LiteralPath $MultislotModelDirectory).Path
   & (Join-Path $PSScriptRoot 'fetch-model.ps1')
   if (-not $?) { throw 'Model fetch failed' }
 
   python -m pip install --disable-pip-version-check -r requirements-build.txt
   if ($LASTEXITCODE -ne 0) { throw 'Python dependency installation failed' }
+  & (Join-Path $PSScriptRoot 'prepare_mozc_source.ps1') -SkipDependencyDownload:$SkipMozcDependencies
+  if (-not $?) { throw 'Mozc source preparation failed' }
+  $MozcSrc = Join-Path $RepoRoot 'build\mozc-src\src'
+  $Model = Join-Path $env:YAMATANA_BUNDLE_MULTISLOT 'dual-encoder-v2-70m-fp16.onnx'
+  $CandidateVectors = Join-Path $env:YAMATANA_BUNDLE_MULTISLOT 'candidate_vectors.sqlite3'
+  python scripts/build_candidate_vectors.py $Model --vocabulary data/massive_homophone_database.json `
+    --mozc-dictionary (Join-Path $MozcSrc 'data\dictionary_oss') --output $CandidateVectors `
+    --compute-mode $CandidateBuildCompute --reuse
+  if ($LASTEXITCODE -ne 0) { throw 'Multi-Slot candidate dictionary build failed' }
   $env:YAMATANA_HEADLESS_TESTS = '1'
   python -m pytest -q
   if ($LASTEXITCODE -ne 0) { throw 'Python tests failed' }
@@ -27,9 +42,6 @@ try {
   $CheckProcess = Start-Process (Join-Path $RepoRoot 'dist\YamatanaAIIME\YamatanaAIIME.exe') -ArgumentList '--check' -Wait -PassThru
   if ($CheckProcess.ExitCode -ne 0) { throw "PyInstaller executable startup verification failed with exit code $($CheckProcess.ExitCode)" }
 
-  & (Join-Path $PSScriptRoot 'prepare_mozc_source.ps1') -SkipDependencyDownload:$SkipMozcDependencies
-  if (-not $?) { throw 'Mozc source preparation failed' }
-  $MozcSrc = Join-Path $RepoRoot 'build\mozc-src\src'
   Push-Location $MozcSrc
   try {
     python build_tools/build_qt.py --release --confirm_license --target_arch=x64
@@ -75,6 +87,11 @@ try {
   [IO.File]::WriteAllText((Join-Path $RepoRoot 'release\SHA256SUMS.txt'), $Line, [Text.UTF8Encoding]::new($false))
   Copy-Item (Join-Path $PSScriptRoot 'install-msi.ps1') (Join-Path $RepoRoot 'release\install-msi.ps1') -Force
   Copy-Item (Join-Path $PSScriptRoot 'Install-Yamatana-AI-IME.cmd') (Join-Path $RepoRoot 'release\Install-Yamatana-AI-IME.cmd') -Force
+  $ReleaseInstaller = "Install-Fumiori-$($ProductVersion -replace '\.0$', '').bat"
+  $BatchSource = Join-Path $PSScriptRoot $ReleaseInstaller
+  if (Test-Path -LiteralPath $BatchSource) {
+    Copy-Item -LiteralPath $BatchSource -Destination (Join-Path $RepoRoot 'release' $ReleaseInstaller)
+  }
   Write-Host "RELEASE_BUILD_PASS: $Msi $Hash"
 } finally {
   Pop-Location

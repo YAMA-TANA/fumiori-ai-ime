@@ -219,6 +219,11 @@ bool ExchangePayload(const std::wstring& pipe_name, const std::string& payload,
   return SharedPipeSlot().Exchange(pipe_name, payload, timeout_ms, response);
 }
 
+PersistentPipeSlot& RealtimePipeSlot() {
+  static PersistentPipeSlot* const slot = new PersistentPipeSlot();
+  return *slot;
+}
+
 bool ParseResponse(const std::string& response, const std::string& request_id,
                    const std::set<std::string>& allowed,
                    std::vector<RankedCandidate>* output) {
@@ -466,8 +471,28 @@ bool SendBatchRequest(const std::wstring& pipe_name,
   }
   const int budget_ms = std::min(timeout_ms, 3000);
   std::string response;
-  if (!ExchangePayload(pipe_name, payload, budget_ms, &response)) return false;
-  return ParseBatchResponse(response, request_id, allowed, results);
+  if (std::strcmp(inference_trigger, "realtime") != 0) {
+    return ExchangePayload(pipe_name, payload, budget_ms, &response) &&
+           ParseBatchResponse(response, request_id, allowed, results);
+  }
+  const auto started = GetTickCount64();
+  const bool received =
+      RealtimePipeSlot().Exchange(pipe_name, payload, budget_ms, &response);
+  const bool valid = received &&
+      ParseBatchResponse(response, request_id, allowed, results);
+  wchar_t enabled[2] = {};
+  if (GetEnvironmentVariableW(L"YAMATANA_LIVE_METRICS", enabled, 2) == 1 &&
+      enabled[0] == L'1') {
+    const auto elapsed = GetTickCount64() - started;
+    const wchar_t* status = valid ? L"response" :
+        (!received && elapsed >= static_cast<ULONGLONG>(budget_ms) ?
+         L"timeout" : L"error");
+    wchar_t message[160];
+    swprintf_s(message, L"[Fumiori live] ipc_status=%ls ipc_ms=%llu\n",
+               status, elapsed);
+    OutputDebugStringW(message);
+  }
+  return valid;
 }
 
 bool SendPrefetchRequest(const std::wstring& pipe_name,

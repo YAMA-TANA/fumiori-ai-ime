@@ -14,7 +14,7 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
-from typing import Iterable, Mapping, Optional
+from typing import Iterable, Optional
 
 import numpy as np
 
@@ -31,6 +31,7 @@ class PersistentEmbeddingStore:
         model_key: str,
         *,
         dimension: int = 384,
+        read_only: bool = False,
     ) -> None:
         self.path = Path(path)
         self.model_key = str(model_key)
@@ -38,6 +39,18 @@ class PersistentEmbeddingStore:
         self._lock = threading.RLock()
         self._connection: Optional[sqlite3.Connection] = None
         try:
+            if read_only:
+                self._connection = sqlite3.connect(
+                    self.path.resolve().as_uri() + "?mode=ro&immutable=1",
+                    uri=True, check_same_thread=False,
+                )
+                self._connection.execute("PRAGMA mmap_size=1073741824")
+                if self._connection.execute(
+                    "SELECT 1 FROM candidate_embeddings WHERE model_key = ? LIMIT 1",
+                    (self.model_key,),
+                ).fetchone() is None:
+                    raise ValueError("dictionary has no vectors for this model")
+                return
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self._connection = sqlite3.connect(
                 str(self.path), timeout=30.0, check_same_thread=False
@@ -69,16 +82,10 @@ class PersistentEmbeddingStore:
                 )
                 """
             )
-            # A model update invalidates every old vector.  Removing old
-            # generations keeps the user's persistent dictionary bounded.
-            self._connection.execute(
-                "DELETE FROM candidate_embeddings WHERE model_key <> ?",
-                (self.model_key,),
-            )
             self._connection.commit()
-        except (OSError, sqlite3.Error) as exc:
+        except (OSError, sqlite3.Error, ValueError) as exc:
             LOG.warning("candidate embedding store disabled: %s", exc)
-            self._connection = None
+            self.close()
 
     @property
     def enabled(self) -> bool:
@@ -107,7 +114,7 @@ class PersistentEmbeddingStore:
             return unique
         return [word for word in unique if word not in present]
 
-    def get_many(self, words: Iterable[str]) -> Mapping[str, np.ndarray]:
+    def get_many(self, words: Iterable[str]) -> dict[str, np.ndarray]:
         unique = list(dict.fromkeys(str(word) for word in words if str(word)))
         if not unique or self._connection is None:
             return {}
@@ -125,7 +132,7 @@ class PersistentEmbeddingStore:
                         [self.model_key, *chunk],
                     ).fetchall()
                     for word, dimension, blob in rows:
-                        if int(dimension) != self.dimension:
+                        if int(dimension) != self.dimension or len(blob) != self.dimension * 2:
                             continue
                         vector = np.frombuffer(blob, dtype=np.float16)
                         if vector.size != self.dimension:

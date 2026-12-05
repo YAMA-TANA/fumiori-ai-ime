@@ -416,7 +416,7 @@ TEST(AiRewriterTest, FinishReportsHumanCorrectionWhenAiCandidateOverridden) {
 
   const std::wstring pipe_name =
       L"\\\\.\\pipe\\yamatana_ai_rewriter_feedback_test";
-  FakeRankerServer server(pipe_name, "c0", "", 2);
+  FakeRankerServer server(pipe_name, "c0", "", 1);
   ASSERT_TRUE(server.valid());
   AiRewriter rewriter(pipe_name);
 
@@ -429,13 +429,11 @@ TEST(AiRewriterTest, FinishReportsHumanCorrectionWhenAiCandidateOverridden) {
   rejected->attributes |= converter::Attribute::RERANKED;
 
   rewriter.Finish(request, segments);
-  for (int attempt = 0; attempt < 20 && server.requests().size() < 2; ++attempt) {
+  for (int attempt = 0; attempt < 20 && server.requests().size() < 1; ++attempt) {
     Sleep(1);
   }
-  ASSERT_EQ(server.requests().size(), 2);
+  ASSERT_EQ(server.requests().size(), 1);
   EXPECT_NE(server.requests()[0].find("\"inference_trigger\":\"feedback\""),
-            std::string::npos);
-  EXPECT_NE(server.requests()[1].find("\"inference_trigger\":\"context_prefetch\""),
             std::string::npos);
 }
 
@@ -455,67 +453,50 @@ TEST(AiRewriterTest, PrefetchClientWritesToPipe) {
   ASSERT_EQ(server.requests().size(), 1);
 }
 
-TEST(AiRewriterTest, FinishPrefetchesTheCommittedContextForTheNextConversion) {
+TEST(AiRewriterTest, LiveResultAppliesOnlyToTheSubmittedCandidatesAndContext) {
   const std::wstring pipe_name =
-      L"\\\\.\\pipe\\yamatana_ai_rewriter_post_commit_prefetch_test";
-  FakeRankerServer server(
-      pipe_name, "c0", "\"inference_trigger\":\"context_prefetch\"", 1);
+      L"\\\\.\\pipe\\fumiori_live_result_test";
+  FakeRankerServer server(pipe_name, "c1", "\"inference_trigger\":\"realtime\"", 1);
   ASSERT_TRUE(server.valid());
-
+  AiRewriter rewriter(pipe_name);
+  FumioriLiveRankState state;
   commands::Context context;
-  context.set_preceding_text("庭の大きな");
-  const ConversionRequest request =
-      ConversionRequestBuilder().SetContext(context).Build();
+  context.set_preceding_text("庭の");
+  context.set_following_text("が咲く");
+  ConversionRequest::Options options;
+  options.used_in_predictor_realtime_conversion = true;
+  options.skip_slow_rewriters = true;
+  options.fumiori_live_rank = &state;
+  const auto request = ConversionRequestBuilder()
+      .SetContextView(context).SetOptions(options).Build();
 
   Segments segments;
   Segment* segment = segments.add_segment();
   segment->set_key("はな");
-  segment->add_candidate()->value = "花";
   segment->add_candidate()->value = "鼻";
-
-  AiRewriter rewriter(pipe_name);
-  rewriter.Finish(request, segments);
-  for (int attempt = 0; attempt < 100 && server.requests().empty(); ++attempt) {
-    Sleep(1);
-  }
-  ASSERT_EQ(server.requests().size(), 1);
-  EXPECT_NE(server.requests()[0].find(
-                "\"preceding_text\":\"庭の大きな花\""),
+  segment->add_candidate()->value = "花";
+  EXPECT_FALSE(rewriter.Rewrite(request, &segments));
+  ASSERT_TRUE(state.ready);
+  for (int i = 0; i < 500 && !state.ready->load(); ++i) Sleep(2);
+  ASSERT_TRUE(state.ready->load());
+  const auto requests = server.requests();
+  ASSERT_EQ(requests.size(), 1);
+  EXPECT_NE(requests[0].find("\"composition\":{\"preceding_text\":\"庭の\","
+                             "\"following_text\":\"が咲く\",\"readings\":[\"はな\"]}"),
             std::string::npos);
-}
 
-TEST(AiRewriterTest, FinishPrefetchIncludesMozcHistoryWhenHostContextIsEmpty) {
-  const std::wstring pipe_name =
-      L"\\\\.\\pipe\\yamatana_ai_rewriter_history_prefetch_test";
-  FakeRankerServer server(
-      pipe_name, "c0", "\"inference_trigger\":\"context_prefetch\"", 1);
-  ASSERT_TRUE(server.valid());
-
-  Segments segments;
-  Segment* history = segments.add_segment();
-  history->set_segment_type(Segment::HISTORY);
-  history->set_key("かれの");
-  history->add_candidate()->value = "彼の";
-  Segment* committed = segments.add_segment();
-  committed->set_key("かおの");
-  committed->add_candidate()->value = "顔の";
-
-  const ConversionRequest request;
-  AiRewriter rewriter(pipe_name);
-  rewriter.Finish(request, segments);
-  for (int attempt = 0; attempt < 100 && server.requests().empty(); ++attempt) {
-    Sleep(1);
-  }
-  ASSERT_EQ(server.requests().size(), 1);
-  EXPECT_NE(server.requests()[0].find(
-                "\"preceding_text\":\"彼の顔の\""),
-            std::string::npos);
+  segment->mutable_candidate(1)->value = "華";
+  EXPECT_FALSE(rewriter.Rewrite(request, &segments));
+  segment->mutable_candidate(1)->value = "花";
+  EXPECT_TRUE(rewriter.Rewrite(request, &segments));
+  EXPECT_TRUE(state.adopted);
+  EXPECT_EQ(segments.conversion_segment(0).candidate(0).value, "花");
 }
 
 TEST(AiRewriterTest, CommittedFaceContextMatchesNextNoseConversion) {
   const std::wstring pipe_name =
       L"\\\\.\\pipe\\yamatana_ai_rewriter_face_nose_commit_test";
-  FakeRankerServer server(pipe_name, "c1", "", 2);
+  FakeRankerServer server(pipe_name, "c1", "", 1);
   ASSERT_TRUE(server.valid());
   AiRewriter rewriter(pipe_name);
 
@@ -538,7 +519,7 @@ TEST(AiRewriterTest, CommittedFaceContextMatchesNextNoseConversion) {
   EXPECT_EQ(next.conversion_segment(0).candidate(0).value, "鼻");
 
   const auto requests = server.requests();
-  ASSERT_EQ(requests.size(), 2);
+  ASSERT_EQ(requests.size(), 1);
   for (const std::string& payload : requests) {
     EXPECT_NE(payload.find("\"preceding_text\":\"彼の顔の\""),
               std::string::npos);

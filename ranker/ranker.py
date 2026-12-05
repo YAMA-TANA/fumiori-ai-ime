@@ -477,7 +477,9 @@ def process_line(line: bytes, ranker: Any) -> Optional[bytes]:
                     ranker.clear_cache()
                 entries_count = 0
                 if hasattr(ranker, "reload_user_dictionary"):
-                    entries_count = int(ranker.reload_user_dictionary(warm_embeddings=True))
+                    entries_count = int(ranker.reload_user_dictionary(
+                        warm_embeddings=getattr(ranker, "model_architecture", "") != "v2-multislot",
+                    ))
                 payload = {"request_id": req_id, "ok": True, "entries": entries_count}
                 return (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
             if cmd == "reload_settings":
@@ -964,7 +966,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             ranker = OnnxDualEncoderIMEReranker(
                 settings=product_settings,
                 model_path=selected_model,
-                candidate_warmup_limit=500_000 if args.pipe else 0,
+                candidate_warmup_limit=0,
             )
             LOG.info(
                 "Dual-Encoder 70M ONNX model loaded in %.1f ms (device=%s, model=%s)",

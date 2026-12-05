@@ -37,6 +37,8 @@ def asset(local_path, installed_path):
 def staged_asset(local_path, installed_path, output_name):
     """Copy a model to a stable package name before PyInstaller collects it."""
     source = Path(asset(local_path, installed_path))
+    if source.name == output_name:
+        return str(source)
     staged = ROOT / "build" / "pyinstaller-models" / output_name
     staged.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, staged)
@@ -66,12 +68,19 @@ all_datas = [
 ]
 
 if multislot_dir:
-    for filename in ("dual-encoder-v2-70m-fp16.onnx", "proj_heads.npz", "tokenizer.json"):
-        source = Path(multislot_dir).resolve() / filename
+    from scripts.build_candidate_vectors import packaged_vector_count
+
+    model_root = Path(multislot_dir).resolve()
+    for filename in ("dual-encoder-v2-70m-fp16.onnx", "proj_heads.npz", "tokenizer.json",
+                     "candidate_vectors.sqlite3"):
+        source = model_root / filename
         if not source.is_file():
             raise FileNotFoundError(source)
         all_datas.append((str(source), "models/onnx"))
-    calibration = Path(multislot_dir).resolve() / "ranking_calibration.json"
+    if not packaged_vector_count(model_root / "dual-encoder-v2-70m-fp16.onnx",
+                                 model_root / "candidate_vectors.sqlite3"):
+        raise ValueError("The bundled Multi-Slot candidate vectors are incomplete or use different weights")
+    calibration = model_root / "ranking_calibration.json"
     if calibration.is_file():
         all_datas.append((str(calibration), "models/onnx"))
 else:

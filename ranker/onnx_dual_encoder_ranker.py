@@ -45,6 +45,7 @@ try:
         english_continuation,
         contextual_english_evidence,
         is_ambiguous_english,
+        multislot_collocation_bonus,
     )
 except Exception:  # Lightweight unit-test stubs may omit ranker.scoring.
     def english_continuation(raw_ascii, preceding_text, candidate):
@@ -55,6 +56,9 @@ except Exception:  # Lightweight unit-test stubs may omit ranker.scoring.
 
     def is_ambiguous_english(text, reading=""):
         return False
+
+    def multislot_collocation_bonus(prefix, suffix, text):
+        return 0.0
 
     def should_block_katakana_demotion(
         winner_text: str, mozc_top_text: str, reading: str, alternatives: Sequence[str]
@@ -305,16 +309,19 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
             cached = self._multislot_cache.get(key)
             if cached is not None:
                 self._multislot_cache.move_to_end(key)
-        if cached is None:
+        evaluated_now = cached is None
+        if evaluated_now:
             self._bump_stat("context_misses")
+            self._bump_stat("multislot_context_onnx_started")
             cached = self.encode_slots(before, readings, after)
+            self._bump_stat("multislot_context_onnx_completed")
             with self._cache_lock:
                 self._multislot_cache[key] = cached
                 if len(self._multislot_cache) > 128:
                     self._multislot_cache.popitem(last=False)
         else:
             self._bump_stat("context_hits")
-        return cached[offsets]
+        return cached[offsets], evaluated_now
 
     def rank(self, request: Dict[str, Any]) -> Dict[str, Any]:
         if getattr(self, "model_architecture", "") != "v2-multislot":
@@ -339,24 +346,22 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
         segments = request.get("segments", [])
         if not segments:
             return result
+        self._bump_stat("multislot_requests")
         self._mark_live_activity()
         words = [
             [str(c.get("surface") or _candidate_text(c)) for c in segment.get("candidates", [])]
             for segment in segments
         ]
         unique = list(dict.fromkeys(word for row in words for word in row if word))
-        if realtime:
-            with self._cache_lock:
-                missing = [word for word in unique if word not in self.candidate_cache]
-            if len(missing) > 24:
-                self.prefetch_candidate_batch_async(request)
-                self._bump_stat("realtime_misses")
-                return _NonCacheableBatchResponse(result)
-            self.preload_candidates(missing, persist=False)
-        else:
-            self.preload_candidates(unique)
-        vectors = self._multislot_vectors(request)
-        for index, (segment, alternatives, vector) in enumerate(zip(segments, words, vectors)):
+        vectors, inferred = self._multislot_vectors(request)
+        embeddings = self._multislot_candidate_embeddings(unique)
+        semantic_scores = [
+            [float(vector @ embeddings[word]) - self.multislot_rank_prior * rank if word else -math.inf
+             for rank, word in enumerate(row)]
+            for vector, row in zip(vectors, words)
+        ]
+        promoted = False
+        for index, (segment, alternatives, base_scores) in enumerate(zip(segments, words, semantic_scores)):
             if len(alternatives) <= 1 or not all(alternatives):
                 continue
             prefix = str(segment.get("preceding_text", ""))
@@ -377,8 +382,28 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
                 self._bump_stat("english_auto_hits")
                 result["segments"][index].update(winner_id=english, confidence=0.95)
                 continue
-            scores = [float(vector @ self.get_candidate_embedding(word)) - self.multislot_rank_prior * rank
-                      for rank, word in enumerate(alternatives)]
+            local_prefix = prefix
+            if index and words[index - 1]:
+                previous = segments[index - 1]
+                previous_top = words[index - 1][0]
+                previous_winner = result["segments"][index - 1]["winner_id"]
+                if _adjacent(previous, segment) and previous_top and prefix.endswith(previous_top):
+                    previous_surface = next(
+                        word for candidate, word in zip(previous["candidates"], words[index - 1])
+                        if str(candidate["id"]) == previous_winner
+                    )
+                    local_prefix = prefix[:-len(previous_top)] + previous_surface
+            local_suffix = suffix
+            if index + 1 < len(segments) and _adjacent(segment, segments[index + 1]):
+                following_words = words[index + 1]
+                following_scores = semantic_scores[index + 1]
+                if following_words and following_words[0] and suffix.startswith(following_words[0]):
+                    following_winner = max(range(len(following_scores)), key=following_scores.__getitem__)
+                    if following_scores[following_winner] - following_scores[0] >= self.multislot_realtime_margin:
+                        local_suffix = following_words[following_winner] + suffix[len(following_words[0]):]
+            collocations = [multislot_collocation_bonus(local_prefix, local_suffix, word)
+                            for word in alternatives]
+            scores = [score + bonus for score, bonus in zip(base_scores, collocations)]
             if self.seamless_english and any(
                 not word.isascii() and not is_ambiguous_english(word) for word in alternatives
             ):
@@ -397,7 +422,10 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
             required_margin = self.multislot_realtime_margin if realtime else self.multislot_explicit_margin
             if winner == 0 or margin < required_margin:
                 continue
-            if should_protect_hiragana_mozc_top(alternatives[winner], alternatives[0], reading, suffix):
+            confirmed_kana = alternatives[winner] == reading and collocations[winner] > 0
+            if not confirmed_kana and should_protect_hiragana_mozc_top(
+                alternatives[winner], alternatives[0], reading, suffix,
+            ):
                 continue
             if self.katakana_guard and should_block_katakana_demotion(
                 alternatives[winner], alternatives[0], reading, alternatives,
@@ -415,7 +443,15 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
                 confidence = max(confidence, 0.9)
             result["segments"][index].update(winner_id=str(candidates[winner]["id"]),
                                                confidence=round(confidence, 4))
+            promoted = True
+        self._bump_stat("multislot_evaluated")
+        self._bump_stat("multislot_context_inferred", int(inferred))
+        self._bump_stat("multislot_promoted", int(promoted))
         return dict(result)
+
+    def _queue_prefetch(self, request: Dict[str, Any], *, context: bool) -> None:
+        if getattr(self, "model_architecture", "") != "v2-multislot":
+            super()._queue_prefetch(request, context=context)
 
     def _decode_joint_batch(
         self, request: Dict[str, Any], *, cache_only: bool

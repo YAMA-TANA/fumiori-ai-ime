@@ -59,6 +59,9 @@ if ($LASTEXITCODE -ne 0) { throw 'Mozc live correction focus patch failed' }
 python (Join-Path $RepoRoot 'scripts\patch_mozc_correction.py') --checkout $Checkout
 if ($LASTEXITCODE -ne 0) { throw 'Mozc correction patch failed' }
 
+python (Join-Path $RepoRoot 'scripts\patch_mozc_live_refresh.py') --checkout $Checkout
+if ($LASTEXITCODE -ne 0) { throw 'Mozc live refresh patch failed' }
+
 python (Join-Path $RepoRoot 'scripts\patch_mozc_installer_tray.py') --checkout $Checkout
 if ($LASTEXITCODE -ne 0) { throw 'Mozc installer tray patch failed' }
 
