@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-from itertools import islice
 import json
 import math
 from pathlib import Path
@@ -14,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 # Reuse the project's Windows-compatible Transformers import.
 from scripts.train_70m_dual_encoder import AutoTokenizer, ModernBertModel, LoraConfig, get_peft_model
 from ranker.multislot import pack_slots
+from scripts.multislot_training_data import assert_disjoint
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -152,6 +152,8 @@ def main():
     checkpoint.add_argument("--base", type=Path)
     checkpoint.add_argument("--resume", type=Path)
     parser.add_argument("--dataset", type=Path, required=True)
+    parser.add_argument("--extra-dataset", type=Path, action="append", default=[],
+                        help="Additional supervised rows, including real Mozc candidate captures")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--epochs", type=int, default=2)
     parser.add_argument("--batch-size", type=int, default=8)
@@ -163,9 +165,12 @@ def main():
     parser.add_argument("--lr-schedule", choices=["constant", "cosine"], default="constant")
     parser.add_argument("--warmup-ratio", type=float, default=0.05)
     parser.add_argument("--temperature", type=float, default=0.07)
-    parser.add_argument("--teacher-weight", type=float, default=0.3)
-    parser.add_argument("--score-margin", type=float, default=0.0)
-    parser.add_argument("--hardest-slot-weight", type=float, default=0.0)
+    parser.add_argument("--teacher-weight", type=float, default=0.15)
+    parser.add_argument("--score-margin", type=float, default=0.04)
+    parser.add_argument("--hardest-slot-weight", type=float, default=0.35)
+    parser.add_argument("--selection", choices=["sentence", "slot"], default="sentence")
+    parser.add_argument("--allow-teacher-disagreement", action="store_true",
+                        help="Legacy distillation: accept soft targets that contradict gold")
     parser.add_argument("--train-mode", choices=["lora", "full"], default="lora")
     parser.add_argument("--lora-layers", type=int)
     parser.add_argument("--lora-r", type=int, default=8)
@@ -184,7 +189,7 @@ def main():
         parser.error("output must not replace the source checkpoint")
     if args.learning_rate <= 0 or args.validation_interval < 1 or args.validation_limit < 1:
         parser.error("learning rate and validation sizes must be positive")
-    if args.grad_accum < 1 or args.temperature <= 0 or args.teacher_weight < 0:
+    if args.grad_accum < 1 or args.temperature <= 0 or args.teacher_weight < 0 or args.score_margin < 0:
         parser.error("grad-accum and temperature must be positive; teacher-weight must be non-negative")
     if args.patience < 0 or ((args.snapshot_best or args.patience) and not args.validation):
         parser.error("snapshot and early stopping require validation; patience cannot be negative")
@@ -234,8 +239,12 @@ def main():
         heads = torch.load(args.resume / "heads.pt", map_location="cpu", weights_only=True)
         for name, state in heads.items():
             getattr(model, name).load_state_dict(state)
-    with args.dataset.open(encoding="utf-8") as handle:
-        samples = [json.loads(line) for line in handle if line.strip()]
+    samples = []
+    for dataset in [args.dataset, *args.extra_dataset]:
+        with dataset.open(encoding="utf-8") as handle:
+            samples.extend(json.loads(line) for line in handle if line.strip())
+    if not samples:
+        parser.error("training dataset is empty")
     loader = DataLoader(samples, batch_size=args.batch_size, shuffle=True,
                         collate_fn=lambda rows: make_batch(rows, tokenizer))
     backbone_params = [p for p in model.backbone.parameters() if p.requires_grad]
@@ -262,7 +271,11 @@ def main():
     unimproved = 0
     if args.validation:
         with args.validation.open(encoding="utf-8") as source:
-            valid_samples = [json.loads(line) for line in islice(filter(str.strip, source), args.validation_limit)]
+            all_validation = [json.loads(line) for line in source if line.strip()]
+        assert_disjoint(samples, all_validation)
+        if not all_validation:
+            parser.error("validation dataset is empty")
+        valid_samples = all_validation[:args.validation_limit]
         validation = DataLoader(valid_samples, batch_size=args.batch_size,
                                 collate_fn=lambda rows: make_batch(rows, tokenizer))
 
@@ -271,7 +284,8 @@ def main():
         result = validate(model, validation, device, amp_dtype=amp_dtype)
         history.append({"step": step, **result})
         print(f"validation step {step} {json.dumps(result)}", flush=True)
-        selection = (result["correct"], result["exact"])
+        selection = ((result["exact"], result["correct"]) if args.selection == "sentence"
+                     else (result["correct"], result["exact"]))
         if step == 0 and args.select_trained:
             return
         if best is None or selection > best[0]:
@@ -292,23 +306,33 @@ def main():
     stop = False
     micro = 0
     optimizer.zero_grad(set_to_none=True)
-    for _ in range(args.epochs):
-        for batch in loader:
+    for epoch in range(args.epochs):
+        for batch_index, batch in enumerate(loader):
             scores, row_indices, soft = run_scores(model, batch, device, amp_dtype=amp_dtype)
             logits = scores / args.temperature
             slot_loss = F.cross_entropy(
                 logits, torch.zeros(scores.size(0), dtype=torch.long, device=device),
                 reduction="none",
             )
-            loss = slot_loss.mean()
+            # Every sentence gets equal weight, rather than letting long sentences
+            # with many ambiguous slots dominate the gradient.
+            sentence_count = batch[0].size(0)
+            sums = slot_loss.new_zeros(sentence_count).scatter_add(0, row_indices, slot_loss)
+            counts = slot_loss.new_zeros(sentence_count).scatter_add(0, row_indices, torch.ones_like(slot_loss))
+            active = counts > 0
+            loss = (sums[active] / counts[active]).mean()
             if args.hardest_slot_weight:
-                hardest = slot_loss.new_zeros(batch[0].size(0))
+                hardest = slot_loss.new_zeros(sentence_count)
                 hardest = hardest.scatter_reduce(0, row_indices, slot_loss, reduce="amax")
-                loss = torch.lerp(loss, hardest.mean(), args.hardest_slot_weight)
+                loss = torch.lerp(loss, hardest[active].mean(), args.hardest_slot_weight)
             if args.score_margin > 0:
                 gap = scores[:, 0] - scores[:, 1:].amax(dim=1)
                 loss = loss + 2.0 * F.relu(args.score_margin - gap).mean()
             labeled = soft.sum(dim=1) > 0
+            if not args.allow_teacher_disagreement:
+                # A generic relevance teacher can prefer a wrong homophone.
+                # Keep human/corpus gold authoritative; distill only agreeing rows.
+                labeled &= soft[:, 0] >= soft.amax(dim=1)
             if labeled.any() and args.teacher_weight > 0:
                 loss = loss + args.teacher_weight * F.kl_div(
                     logits[labeled].log_softmax(dim=1), soft[labeled], reduction="batchmean",
@@ -319,13 +343,20 @@ def main():
             else:
                 scaled_loss.backward()
             micro += 1
-            if micro % args.grad_accum != 0:
+            remainder = micro % args.grad_accum
+            final_batch = epoch == args.epochs - 1 and batch_index == len(loader) - 1
+            if remainder and not final_batch:
                 continue
             factor = lr_factor(step, total_opt_steps, warmup_steps, args.lr_schedule)
             for group in optimizer.param_groups:
                 group["lr"] = group["base_lr"] * factor
             if use_scaler:
                 scaler.unscale_(optimizer)
+            if remainder:
+                # Do not discard the final partial accumulation window.
+                for parameter in model.parameters():
+                    if parameter.grad is not None:
+                        parameter.grad.mul_(args.grad_accum / remainder)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             if use_scaler:
                 scaler.step(optimizer)
@@ -358,7 +389,12 @@ def main():
     saved_backbone.save_pretrained(args.output)
     tokenizer.save_pretrained(args.output)
     (args.output / "training_metrics.json").write_text(
-        json.dumps({"steps": step, "selected_step": selected, "validation": history}, indent=2) + "\n",
+        json.dumps({"steps": step, "selected_step": selected, "validation": history,
+                    "selection": args.selection, "score_margin": args.score_margin,
+                    "hardest_slot_weight": args.hardest_slot_weight,
+                    "teacher_weight": args.teacher_weight,
+                    "teacher_disagreement": args.allow_teacher_disagreement,
+                    "training_rows": len(samples)}, indent=2) + "\n",
         encoding="utf-8",
     )
 

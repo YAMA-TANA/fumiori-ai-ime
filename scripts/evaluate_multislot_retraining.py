@@ -16,6 +16,7 @@ from ranker.onnx_dual_encoder_ranker import OnnxDualEncoderIMEReranker
 from scripts.benchmark_multislot import CASES, conversion
 from scripts.build_multislot_curriculum import sentence_key
 from ranker.protocol import validate_batch_request
+from scripts.multislot_training_data import iter_runtime_cases
 
 
 def row_key(row):
@@ -84,6 +85,8 @@ class Totals:
 def assess(ranker, cases):
     raw_totals, ranked_totals, realtime_totals = Totals(), Totals(), Totals()
     failures = []
+    baseline_totals = Totals()
+    covered = covered_slots = total_slots = fixed = harmed = 0
     multislot = ranker.model_architecture == "v2-multislot"
     if multislot:
         words = list(dict.fromkeys(c["text"] for req, _ in cases for seg in req["segments"]
@@ -93,28 +96,40 @@ def assess(ranker, cases):
     for request, expected in cases:
         answer = ranker.rank_batch(request)
         segments = request["segments"]
+        baseline = [seg["candidates"][0].get("surface") or seg["candidates"][0]["text"] for seg in segments]
+        baseline_totals.record(baseline, expected, segments)
+        present = [gold in {c.get("surface") or c["text"] for c in seg["candidates"]}
+                   for gold, seg in zip(expected, segments)]
+        covered += int(all(present))
+        covered_slots += sum(present)
+        total_slots += len(present)
         ranked = [
-            next(c["text"] for c in seg["candidates"] if c["id"] == result["winner_id"])
+            next(c.get("surface") or c["text"] for c in seg["candidates"] if c["id"] == result["winner_id"])
             for seg, result in zip(segments, answer["segments"])
         ]
         ranked_totals.record(ranked, expected, segments)
+        fixed += int(baseline != expected and ranked == expected)
+        harmed += int(baseline == expected and ranked != expected)
         if ranked != expected:
             failures.append({"expected": "".join(expected), "actual": "".join(ranked)})
         if multislot:
             live = ranker.rank_realtime_batch({**request, "inference_trigger": "realtime"})
             shown = [
-                next(c["text"] for c in seg["candidates"] if c["id"] == result["winner_id"])
+                next(c.get("surface") or c["text"] for c in seg["candidates"] if c["id"] == result["winner_id"])
                 for seg, result in zip(segments, live["segments"])
             ]
             realtime_totals.record(shown, expected, segments)
-            queries = ranker._multislot_vectors(request)
+            queries, _ = ranker._multislot_vectors(request)
             raw = []
             for seg, query in zip(segments, queries):
-                words = [c["text"] for c in seg["candidates"]]
+                words = [c.get("surface") or c["text"] for c in seg["candidates"]]
                 scores = np.stack([ranker.get_candidate_embedding(word) for word in words]) @ query
                 raw.append(words[int(scores.argmax())])
             raw_totals.record(raw, expected, segments)
-    result = {"runtime": ranked_totals.output(), "failures": failures}
+    result = {"runtime": ranked_totals.output(), "baseline": baseline_totals.output(),
+              "candidate_oracle": {"exact": covered, "sentences": len(cases),
+                                   "covered_slots": covered_slots, "slots": total_slots},
+              "sentence_fixes": fixed, "sentence_regressions": harmed, "failures": failures}
     if multislot:
         result["raw_model"] = raw_totals.output()
         result["realtime_cached"] = realtime_totals.output()
@@ -129,6 +144,8 @@ def main():
     parser.add_argument("--limit", type=int, default=500)
     parser.add_argument("--exclude-training", type=Path, action="append", default=[])
     parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--runtime-capture", type=Path, action="append", default=[],
+                        help="Independent labeled full Mozc requests, retaining candidate rank")
     args = parser.parse_args()
     syntax = [conversion(case, i) for i, case in enumerate(CASES)]
     exclusions = set()
@@ -153,6 +170,11 @@ def main():
                 fixed = assess(ranker, syntax)
                 independent = assess(ranker, natural)
                 reports[label] = {"fixed_syntax": fixed, "independent_corpus": independent}
+                for i, path in enumerate(args.runtime_capture):
+                    captured = list(iter_runtime_cases(path))
+                    if not captured:
+                        parser.error(f"empty runtime capture: {path}")
+                    reports[label][f"runtime_capture_{i}"] = assess(ranker, captured)
                 for name, result in reports[label].items():
                     print(label, name, {key: value for key, value in result.items() if key != "failures"},
                           flush=True)

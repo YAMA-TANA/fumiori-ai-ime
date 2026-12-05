@@ -33,7 +33,7 @@ def tune(ranker, cases):
             answer = ranker.rank_batch(request)
         segments = request["segments"]
         chosen = [
-            next(c["text"] for c in segment["candidates"] if c["id"] == result["winner_id"])
+            next(c.get("surface") or c["text"] for c in segment["candidates"] if c["id"] == result["winner_id"])
             for segment, result in zip(segments, answer["segments"])
         ]
         metrics.record(chosen, expected, segments)
@@ -51,11 +51,11 @@ def tune(ranker, cases):
 
     prior, explicit = max(
         presets,
-        key=lambda item: (totals[item].correct, totals[item].exact, item[1], -item[0]),
+        key=lambda item: (totals[item].exact, totals[item].correct, item[1], -item[0]),
     )
     live = max(
         (m for m in live_margins if m >= explicit),
-        key=lambda m: (rt_totals[prior, m].correct, rt_totals[prior, m].exact, m),
+        key=lambda m: (rt_totals[prior, m].exact, rt_totals[prior, m].correct, m),
     )
     return {
         "rank_prior": prior, "explicit_margin": explicit, "realtime_margin": live,
@@ -72,8 +72,15 @@ def main():
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--development", type=Path, required=True)
     parser.add_argument("--development-limit", type=int, default=192)
+    parser.add_argument("--runtime-capture", action="store_true",
+                        help="Development file contains labeled real Mozc candidate requests")
     args = parser.parse_args()
-    cases = list(corpus_requests(args.development, 0, args.development_limit, set()))
+    if args.runtime_capture:
+        from scripts.multislot_training_data import iter_runtime_cases
+        from itertools import islice
+        cases = list(islice(iter_runtime_cases(args.development), args.development_limit))
+    else:
+        cases = list(corpus_requests(args.development, 0, args.development_limit, set()))
     if not cases:
         parser.error("development selection is empty")
     with TemporaryDirectory() as directory:
