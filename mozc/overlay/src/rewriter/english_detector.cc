@@ -26,6 +26,13 @@ constexpr std::array<std::string_view, 16> kTitleExceptions = {
 constexpr std::pair<std::string_view, std::string_view> kEnglishNames[] = {
     {"api", "API"}, {"cpu", "CPU"}, {"github", "GitHub"}, {"gpu", "GPU"},
     {"css", "CSS"}, {"csv", "CSV"}, {"docker", "Docker"}, {"excel", "Excel"},
+    {"directml", "DirectML"}, {"onnx", "ONNX"}, {"git", "Git"},
+    {"chatgpt", "ChatGPT"}, {"npm", "npm"}, {"ssh", "SSH"}, {"ram", "RAM"},
+    {"ssd", "SSD"}, {"usb", "USB"}, {"cuda", "CUDA"}, {"ffmpeg", "FFmpeg"},
+    {"comfyui", "ComfyUI"}, {"mozc", "Mozc"}, {"bazel", "Bazel"},
+    {"vercel", "Vercel"}, {"webgpu", "WebGPU"}, {"webgl", "WebGL"},
+    {"sqlite", "SQLite"}, {"sqlite3", "SQLite3"}, {"huggingface", "Hugging Face"},
+    {"nodejs", "Node.js"}, {"nextjs", "Next.js"}, {"react", "React"},
     {"html", "HTML"}, {"iphone", "iPhone"}, {"javascript", "JavaScript"},
     {"json", "JSON"}, {"llm", "LLM"}, {"macos", "macOS"}, {"openai", "OpenAI"},
     {"office", "Office"}, {"pdf", "PDF"}, {"reddit", "Reddit"},
@@ -419,10 +426,7 @@ std::string_view EnglishAliasForJapaneseName(std::string_view raw) {
 }
 
 std::vector<EnglishSpan> FindMixedEnglishSpans(std::string_view raw) {
-  if (raw.size() < 5 || raw.size() > 96 ||
-      !std::all_of(raw.begin(), raw.end(), [](char c) { return IsLetter(c) || c == ' '; })) {
-    return {};
-  }
+  if (raw.size() < 3 || raw.size() > 512) return {};
   const auto phrase = AnalyzeEnglishPhrase(raw, false, false);
   if (phrase.japanese_tail == std::string_view::npos && !phrase.value.empty()) {
     return {};
@@ -435,25 +439,73 @@ std::vector<EnglishSpan> FindMixedEnglishSpans(std::string_view raw) {
     spans.push_back({0, phrase.japanese_tail, phrase.value});
     start = phrase.japanese_tail;
   }
+  // Work on original keystrokes, not the already transliterated kana.
+  // Recognize names/acronyms and common dictionary words only at plausible
+  // Japanese/English boundaries. Ambiguous complete romaji stays Japanese.
+  const auto right_boundary = [](std::string_view tail, bool known) {
+    if (tail.empty() || !IsLetter(tail.front())) return true;
+    constexpr std::string_view endings[] = {
+        "nitsuite", "toshite", "shimasu", "simasu", "shita", "shite",
+        "sita", "site", "suru", "muke", "yori", "kara", "made", "desu",
+        "wo", "ha", "wa", "ga", "ni", "de", "to", "no", "mo", "he"};
+    for (const auto ending : endings) {
+      if (tail.starts_with(ending)) {
+        const auto rest = tail.substr(ending.size());
+        if (rest.empty() || !IsLetter(rest.front()) ||
+            rest.find_first_of("aiueo") != std::string_view::npos) return true;
+        if (known && rest.size() <= 2) return true;
+      }
+      if (known && tail.size() >= 1 && ending.starts_with(tail)) return true;
+    }
+    return false;
+  };
   for (size_t pos = start; pos < lower.size(); ++pos) {
+    if (!IsLetter(lower[pos])) continue;
+    const bool left_boundary = pos == start || !IsLetter(lower[pos - 1]) ||
+        std::string_view("aiueon").find(lower[pos - 1]) != std::string_view::npos ||
+        (!spans.empty() && spans.back().end == pos);
+    if (!left_boundary) continue;
     const std::string_view remaining = std::string_view(lower).substr(pos);
-    std::string_view name;
+    std::string name;
     size_t length = 0;
     for (const auto& [spelling, value] : kEnglishNames) {
-      if (spelling.size() < 4) continue;
       const size_t match = remaining.starts_with(spelling) ? spelling.size()
                          : value.find(' ') != std::string_view::npos &&
                                    StartsWithFolded(remaining, value) ? value.size() : 0;
       if (match <= length) continue;
       const auto tail = remaining.substr(match);
-      if (!tail.empty() && !LooksLikeJapaneseTail(tail)) continue;
+      if (!right_boundary(tail, true)) continue;
+      // Do not split a longer intact English word such as officework.
+      if (!tail.empty() && IsLetter(tail.front()) &&
+          IsEnglishPrefix(remaining)) continue;
       length = match;
       name = value;
     }
+    // A small bounded dictionary search covers ordinary words such as push.
+    // A complete vowel-final romaji-like word needs case or consonant evidence.
+    size_t letters = 0;
+    while (letters < remaining.size() && letters < 20 &&
+           IsLetter(remaining[letters])) ++letters;
+    for (size_t n = letters; n >= 4 && n > length; --n) {
+      const auto word = remaining.substr(0, n);
+      if (!right_boundary(remaining.substr(n), false)) continue;
+      if (n < remaining.size() && IsLetter(remaining[n]) &&
+          IsEnglishPrefix(remaining)) continue;
+      const int id = WordId(word);
+      if (id < 0 || kWords[id].rank >= 8000) continue;
+      const auto typed = raw.substr(pos, n);
+      const bool capitalized = typed.front() >= 'A' && typed.front() <= 'Z';
+      const bool consonant_end =
+          std::string_view("aiueon").find(word.back()) == std::string_view::npos;
+      if (!capitalized && !consonant_end && !IsStrongEnglish(word)) continue;
+      length = n;
+      name = std::string(typed);
+      break;
+    }
     if (length > 0) {
-      spans.push_back({pos, pos + length, std::string(name)});
+      spans.push_back({pos, pos + length, std::move(name)});
       pos += length - 1;
-      if (spans.size() == 4) break;
+      if (spans.size() == 16) break;
     }
   }
   return spans;
