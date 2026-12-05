@@ -59,7 +59,8 @@ int FindFumioriCompletion(const composer::Composer& composer,
                           const ConversionRequest& request,
                           const ConverterInterface& converter,
                           Segments* segments) {
-  if (!IsLiveConversionSettingEnabled() || request.request().mixed_conversion() ||
+  if (!IsLiveConversionSettingEnabled() || !request.config().use_dictionary_suggest() ||
+      request.request().mixed_conversion() ||
       composer.GetInputMode() != transliteration::HIRAGANA ||
       composer.GetInputFieldType() != commands::Context::NORMAL ||
       composer.GetCursor() != composer.GetLength() ||
@@ -107,6 +108,10 @@ int FindFumioriCompletion(const composer::Composer& composer,
     const auto key = Util::Utf8SubString(live.key, key_length - n, n);
     const auto value = Util::Utf8SubString(live.value, value_length - n, n);
     if (key == value) {
+      if (n > 4) {
+        add_tail(Util::Utf8SubString(key, n - 4, 4),
+                 Util::Utf8SubString(value, n - 4, 4));
+      }
       add_tail(key, value);
       break;
     }
@@ -602,7 +607,7 @@ def patch_checkout(checkout):
          "  candidate_list_visible_ = fumiori_completion_id_ < 0;"),
         ("bool EngineConverter::PredictWithPreferences(\n    const composer::Composer& composer,\n    const ConversionPreferences& preferences) {",
          "bool EngineConverter::PredictWithPreferences(\n    const composer::Composer& composer,\n    const ConversionPreferences& preferences) {\n"
-         "  if (CheckState(SUGGESTION) && fumiori_completion_id_ >= 0 &&\n"
+         "  if (IsLiveConversionSettingEnabled() && CheckState(SUGGESTION) && fumiori_completion_id_ >= 0 &&\n"
          "      composer.GetCursor() == composer.GetLength() &&\n"
          "      composer.GetPendingRomaji().empty() &&\n"
          "      candidate_list_.MoveToId(fumiori_completion_id_)) {\n"
