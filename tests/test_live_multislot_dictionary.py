@@ -149,3 +149,56 @@ def test_onnx_receives_both_document_contexts_and_uses_filtered_slot(multislot):
     np.testing.assert_array_equal(feed["attention_mask"], np.ones((1, len(ids))))
     expected = ranker._project_multislot(hidden[0, positions[2:]].astype(np.float32), "slot_head")
     np.testing.assert_allclose(vectors, expected)
+
+
+@pytest.mark.parametrize("realtime", [True, False])
+@pytest.mark.parametrize("surface,following,learned", [
+    ("昨日", "は雨が降った", "機能"),
+    ("機能", "は改善できる", "昨日"),
+])
+def test_multislot_history_cannot_override_clear_context(
+    monkeypatch, realtime, surface, following, learned
+):
+    import threading
+
+    # Controlled vectors isolate ranking policy from model quality and downloads.
+    ranker = object.__new__(OnnxDualEncoderIMEReranker)
+    ranker.model_architecture = "v2-multislot"
+    ranker.multislot_rank_prior = 0.008
+    ranker.multislot_history_bonus = 0.015
+    ranker.multislot_explicit_margin = 0.025
+    ranker.multislot_realtime_margin = 0.04
+    ranker.user_correction_priority = True
+    ranker.user_corrections = {("きのう", ""): learned}
+    ranker._cache_lock = threading.RLock()
+    ranker.seamless_english = False
+    ranker.katakana_guard = False
+    ranker._bump_stat = lambda *args: None
+    ranker._mark_live_activity = lambda: None
+    ranker._multislot_vectors = lambda request: (np.array([[1.0, 0.0]]), True)
+    ranker._multislot_candidate_embeddings = lambda words: {
+        learned: np.array([0.3, 0.0]), surface: np.array([0.6, 0.0]),
+    }
+
+    def deterministic(prefix, suffix, reading, candidates, *, use_user_correction=True):
+        assert not use_user_correction
+        return None
+
+    ranker._deterministic_rank_without_context = deterministic
+    monkeypatch.setattr("ranker.onnx_dual_encoder_ranker.multislot_collocation_bonus",
+                        lambda *args: 0.0)
+    request = {"request_id": "history", "segments": [{
+        "id": "s0", "read": "きのう", "preceding_text": "",
+        "following_text": following,
+        "candidates": [{"id": "c0", "text": learned, "rank": 1},
+                       {"id": "c1", "text": surface, "rank": 2}],
+    }]}
+    response = ranker.rank_realtime_batch(request) if realtime else ranker.rank_batch(request)
+    assert response["segments"][0]["winner_id"] == "c1"
+
+    # A marginal preference still respects the existing acceptance threshold.
+    ranker._multislot_candidate_embeddings = lambda words: {
+        learned: np.array([0.3, 0.0]), surface: np.array([0.32, 0.0]),
+    }
+    response = ranker.rank_realtime_batch(request) if realtime else ranker.rank_batch(request)
+    assert response["segments"][0]["winner_id"] == "c0"

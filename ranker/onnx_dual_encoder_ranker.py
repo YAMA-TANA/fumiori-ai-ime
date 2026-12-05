@@ -194,6 +194,9 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
         super().__init__(*args, **kwargs)
         self._multislot_cache = OrderedDict()
         self.multislot_rank_prior = 0.008
+        # Learned corrections lack right context: treat them as a bounded prior,
+        # not a hard override. Explicit user dictionary/custom rules stay strong.
+        self.multislot_history_bonus = 0.015
         self.multislot_explicit_margin = 0.025
         self.multislot_realtime_margin = 0.04
         if getattr(self, "model_architecture", "v1") == "v2-multislot":
@@ -369,7 +372,9 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
             reading = str(segment["read"])
             candidates = segment["candidates"]
             full_candidates = [{**item, "text": word} for item, word in zip(candidates, alternatives)]
-            deterministic = self._deterministic_rank_without_context(prefix, suffix, reading, full_candidates)
+            deterministic = self._deterministic_rank_without_context(
+                prefix, suffix, reading, full_candidates, use_user_correction=False,
+            )
             if deterministic is not None and not any(
                 str(item["id"]) == str(deterministic[0]["id"]) and item.get("typing_correction")
                 for item in candidates
@@ -404,6 +409,13 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
             collocations = [multislot_collocation_bonus(local_prefix, local_suffix, word)
                             for word in alternatives]
             scores = [score + bonus for score, bonus in zip(base_scores, collocations)]
+            learned = self._lookup_user_correction(reading, prefix, alternatives)
+            if learned is not None:
+                self._bump_stat("user_correction_hits")
+                scores = [
+                    score + self.multislot_history_bonus if word == learned else score
+                    for word, score in zip(alternatives, scores)
+                ]
             if self.seamless_english and any(
                 not word.isascii() and not is_ambiguous_english(word) for word in alternatives
             ):

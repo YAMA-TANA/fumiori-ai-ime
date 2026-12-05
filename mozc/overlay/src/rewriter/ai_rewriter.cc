@@ -1030,13 +1030,9 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
       if (!IsRerankableSegment(segment) || segment.candidates_size() < 2) {
         continue;
       }
-      // Avoid mid-keystroke flicker on 1-char readings or user-learned history
-      // candidates during space-free realtime conversion.
+      // Avoid mid-keystroke flicker on 1-char readings. Learned Mozc
+      // candidates still need context-aware reranking when the sentence changes.
       if (Util::CharsLen(segment.key()) <= 1) {
-        continue;
-      }
-      if (segment.candidate(0).attributes &
-          converter::Attribute::USER_HISTORY_PREDICTION) {
         continue;
       }
       live_batch.push_back(
