@@ -16,6 +16,8 @@ STRIP_PROTOCOL = """
     optional string recent_keys = 5;
     optional string backspace_target = 6;
     optional uint32 last_input_index = 7;
+    // Display only: never part of the host application's preedit.
+    optional string prediction_suffix = 8;
   }
   optional InputStrip input_strip = 5;
 """
@@ -35,6 +37,138 @@ std::string Composer::GetPendingRomaji() const {
 """
 
 FILL_STRIP = r"""
+
+bool IsFumioriExtension(const converter::Candidate& candidate,
+                        absl::string_view key, absl::string_view value) {
+  constexpr uint32_t kExcluded = converter::Attribute::COMMAND_CANDIDATE |
+      converter::Attribute::PARTIALLY_KEY_CONSUMED |
+      converter::Attribute::TYPING_CORRECTION |
+      converter::Attribute::SPELLING_CORRECTION |
+      converter::Attribute::ENGLISH |
+      converter::Attribute::NUMBER;
+  return !(candidate.attributes & kExcluded) &&
+         candidate.key.size() > key.size() &&
+         candidate.value.size() > value.size() &&
+         absl::string_view(candidate.key).starts_with(key) &&
+         absl::string_view(candidate.value).starts_with(value);
+}
+
+// Probe at most two short suffixes using Mozc's own dictionary/history
+// predictor. Never commit the probe or replace the existing live candidate.
+int FindFumioriCompletion(const composer::Composer& composer,
+                          const ConversionRequest& request,
+                          const ConverterInterface& converter,
+                          Segments* segments) {
+  if (!IsLiveConversionSettingEnabled() || !request.config().use_dictionary_suggest() ||
+      request.request().mixed_conversion() ||
+      composer.GetInputMode() != transliteration::HIRAGANA ||
+      composer.GetInputFieldType() != commands::Context::NORMAL ||
+      composer.GetCursor() != composer.GetLength() ||
+      !composer.GetPendingRomaji().empty() ||
+      !request.context().following_text().empty() ||
+      segments->conversion_segments_size() != 1) return -1;
+  const int live_index = FindLiveConversionCandidateIndex(*segments, composer);
+  if (live_index < 0) return -1;
+  auto* segment = segments->mutable_conversion_segment(0);
+  const converter::Candidate live = segment->candidate(live_index);
+  if (live.key != composer.GetQueryForConversion() ||
+      live.key != composer.GetQueryForPrediction() ||
+      (live.attributes & (converter::Attribute::ENGLISH |
+                          converter::Attribute::TYPING_CORRECTION))) return -1;
+  // Prefer a native whole-composition prediction whenever it extends the
+  // visible surface, not simply a different conversion of the typed reading.
+  for (int i = 0; i < segment->candidates_size(); ++i) {
+    if (IsFumioriExtension(segment->candidate(i), live.key, live.value)) return i;
+  }
+  if (Util::CharsLen(live.key) < 5) return -1;
+
+  std::vector<std::pair<std::string, std::string>> tails;
+  auto add_tail = [&](absl::string_view key, absl::string_view value) {
+    const size_t length = Util::CharsLen(key);
+    if (length < 3 || length > 14 || key.size() >= live.key.size() ||
+        value.empty() || value.size() >= live.value.size() ||
+        !absl::string_view(live.key).ends_with(key) ||
+        !absl::string_view(live.value).ends_with(value) ||
+        Util::GetScriptType(key) != Util::HIRAGANA) return;
+    for (const auto& item : tails) if (item.first == key) return;
+    tails.emplace_back(std::string(key), std::string(value));
+  };
+  const auto inner = live.inner_segments();
+  for (int count : {1, 2}) {
+    if (inner.size() > static_cast<size_t>(count)) {
+      const auto [key, value] = inner.GetSuffixKeyAndValue(count);
+      add_tail(key, value);
+    }
+  }
+  // Some candidates do not carry inner-segment boundaries. A literal
+  // kana tail still gives us a safe surface-aligned boundary.
+  const size_t key_length = Util::CharsLen(live.key);
+  const size_t value_length = Util::CharsLen(live.value);
+  for (size_t n = std::min<size_t>(14, std::min(key_length, value_length)); n >= 3; --n) {
+    const auto key = Util::Utf8SubString(live.key, key_length - n, n);
+    const auto value = Util::Utf8SubString(live.value, value_length - n, n);
+    if (key == value) {
+      if (n > 4) {
+        add_tail(Util::Utf8SubString(key, n - 4, 4),
+                 Util::Utf8SubString(value, n - 4, 4));
+      }
+      add_tail(key, value);
+      break;
+    }
+  }
+
+  int probes = 0;
+  for (const auto& [tail_key, tail_value] : tails) {
+    const std::string prefix_key = live.key.substr(0, live.key.size() - tail_key.size());
+    const std::string prefix_value = live.value.substr(0, live.value.size() - tail_value.size());
+    composer::Composer tail = composer;
+    tail.DeleteRange(0, Util::CharsLen(prefix_key));
+    tail.MoveCursorToEnd();
+    if (tail.GetQueryForPrediction() != tail_key) continue;
+    if (++probes > 2) break;
+
+    auto options = request.options();
+    options.use_actual_converter_for_realtime_conversion = false;
+    options.skip_slow_rewriters = true;
+    options.fumiori_live_rank = nullptr;
+    options.max_dictionary_prediction_candidates_size = 12;
+    commands::Context context = request.context();
+    context.set_preceding_text(context.preceding_text() + prefix_value);
+    const auto probe_request = ConversionRequestBuilder()
+        .SetConversionRequestView(request)
+        .SetComposer(tail)
+        .SetContext(context)
+        .SetOptions(options)
+        .SetRequestType(ConversionRequest::SUGGESTION)
+        .SetKey(tail_key)
+        .Build();
+    Segments probe = *segments;
+    probe.clear_conversion_segments();
+    if (!converter.StartPrediction(probe_request, &probe) ||
+        probe.conversion_segments_size() != 1) continue;
+    const auto& predicted = probe.conversion_segment(0);
+    for (int i = 0; i < predicted.candidates_size(); ++i) {
+      const auto& completion = predicted.candidate(i);
+      if (!IsFumioriExtension(completion, tail_key, tail_value)) continue;
+      // A synthetic whole-sentence candidate must not train the history
+      // model as if the user had entered that entire dictionary reading.
+      converter::Candidate combined;
+      combined.key = prefix_key + completion.key;
+      combined.value = prefix_value + completion.value;
+      combined.content_key = combined.key;
+      combined.content_value = combined.value;
+      combined.lid = live.lid;
+      combined.rid = completion.rid;
+      combined.cost = completion.cost;
+      combined.attributes = converter::Attribute::NO_LEARNING;
+      const int index = segment->candidates_size();
+      *segment->add_candidate() = std::move(combined);
+      return index;
+    }
+  }
+  return -1;
+}
+
 void FillInputStrip(const composer::Composer& composer,
                     const converter::Candidate* displayed,
                     commands::Preedit* preedit) {
@@ -182,13 +316,27 @@ void UpdateInputStrip(TipTextService* text_service, ITfContext* context,
     cached = {};
   }
 
-  RECT rect{};
-  const bool caret = view && ReadInputStripCaret(context, cookie, view.get(), &rect);
-  if (!caret) rect = composition_anchor;
+  // Anchor the reading to the beginning of the live composition rather
+  // than chasing the caret on each keystroke.
+  // Keep the true caret separately; the reading and prediction have
+  // intentionally different anchors.
+  if (view && !command->output().preedit().input_strip().prediction_suffix().empty()) {
+    RECT prediction{};
+    if (ReadInputStripCaret(context, cookie, view.get(), &prediction)) {
+      auto* anchor = app_info->mutable_input_prediction_caret();
+      anchor->set_left(prediction.left);
+      anchor->set_top(prediction.top);
+      anchor->set_right(prediction.right);
+      anchor->set_bottom(prediction.bottom);
+    }
+  }
+  RECT rect = composition_anchor;
+  const bool composition = rect.bottom > rect.top;
+  if (!composition && view) ReadInputStripCaret(context, cookie, view.get(), &rect);
   if (rect.bottom > rect.top) {
     if (has_bounds) cached = {gui.hwndFocus, revision, bounds, rect};
     SetInputStripAnchor(rect, app_info);
-    InputStripDebug(caret ? L"TSF caret anchor" : L"TSF composition anchor");
+    InputStripDebug(composition ? L"TSF composition anchor" : L"TSF caret anchor");
     return;
   }
 
@@ -204,22 +352,10 @@ void UpdateInputStrip(TipTextService* text_service, ITfContext* context,
     SetInputStripAnchor(rect, app_info);
     InputStripDebug(L"Win32 caret anchor");
   } else {
-    POINT edge{document_bounds.left, document_bounds.bottom};
-    if (FAILED(bounds_result)) {
-      RECT client{};
-      if (!::GetClientRect(gui.hwndFocus, &client) || ::IsRectEmpty(&client)) {
-        InputStripDebug(L"TSF no anchor; waiting for layout", bounds_result);
-        return;
-      }
-      edge = {client.left, client.bottom};
-      if (!::ClientToScreen(gui.hwndFocus, &edge)) {
-        InputStripDebug(L"Win32 input window position unavailable");
-        return;
-      }
-    }
-    SetInputStripAnchor({edge.x, edge.y - 1, edge.x, edge.y}, app_info);
-    InputStripDebug(SUCCEEDED(bounds_result) ? L"TSF document edge anchor"
-                                            : L"Win32 input window edge anchor");
+    // A document edge is not a text position. Wait for a valid layout
+    // rather than displaying the reading somewhere unrelated to the input.
+    app_info->set_show_input_strip(false);
+    InputStripDebug(L"TSF no text anchor; waiting for layout", bounds_result);
   }
 }
 
@@ -238,6 +374,7 @@ void WindowManager::UpdateInputStrip(const commands::RendererCommand& command) {
       (app_info.has_show_input_strip() && !app_info.show_input_strip())) {
     InputStripDebug(L"Renderer strip disabled or no live preedit");
     input_strip_.Hide();
+    inline_prediction_.Hide();
     return;
   }
   const auto& anchor = app_info.input_strip_caret();
@@ -256,6 +393,7 @@ void WindowManager::UpdateInputStrip(const commands::RendererCommand& command) {
   } else {
     InputStripDebug(L"Renderer waiting for an anchor");
     input_strip_.Hide();
+    inline_prediction_.Hide();
     return;
   }
 
@@ -266,6 +404,7 @@ void WindowManager::UpdateInputStrip(const commands::RendererCommand& command) {
       (!::IsWindow(target) || ::GetAncestor(target, GA_ROOT) != ::GetForegroundWindow())) {
     InputStripDebug(L"Renderer input window is no longer in the foreground");
     input_strip_.Hide();
+    inline_prediction_.Hide();
     return;
   }
   RECT physical{};
@@ -274,6 +413,7 @@ void WindowManager::UpdateInputStrip(const commands::RendererCommand& command) {
   if (!GetWorkingAreaFromPoint(CPoint(physical.left, physical.top), &work_area)) {
     InputStripDebug(L"Renderer monitor work area unavailable");
     input_strip_.Hide();
+    inline_prediction_.Hide();
     return;
   }
   RECT candidate{};
@@ -282,6 +422,28 @@ void WindowManager::UpdateInputStrip(const commands::RendererCommand& command) {
   input_strip_.Update(preedit.input_strip(), physical, work_area,
                       GetDpiForPoint(physical.left, physical.top),
                       avoid_candidate ? &candidate : nullptr);
+
+  if (preedit.input_strip().prediction_suffix().empty() ||
+      !app_info.has_input_prediction_caret() || composition.vertical_writing()) {
+    inline_prediction_.Hide();
+    return;
+  }
+  const auto& prediction = app_info.input_prediction_caret();
+  RECT prediction_logical{prediction.left(), prediction.top(),
+                          prediction.right(), prediction.bottom()};
+  RECT prediction_physical{};
+  layout_manager_->GetRectInPhysicalCoords(target, prediction_logical, &prediction_physical);
+  CRect prediction_work;
+  if (!GetWorkingAreaFromPoint(CPoint(prediction_physical.left,
+                                     prediction_physical.top), &prediction_work)) {
+    inline_prediction_.Hide();
+    return;
+  }
+  commands::Preedit::InputStrip ghost;
+  ghost.set_reading(preedit.input_strip().prediction_suffix());
+  inline_prediction_.Update(ghost, prediction_physical, prediction_work,
+      GetDpiForPoint(prediction_physical.left, prediction_physical.top),
+      avoid_candidate ? &candidate : nullptr);
 }
 
 """
@@ -417,7 +579,8 @@ def patch_checkout(checkout):
          "    optional Rectangle input_strip_caret = 15;\n"
          "    optional bool show_input_strip = 16;\n"
          "    optional uint32 input_strip_window_handle = 17;\n"
-         "    optional bool keep_candidate_layout = 18;"),
+         "    optional bool keep_candidate_layout = 18;\n"
+         "    optional Rectangle input_prediction_caret = 19;"),
     ])
     edit(checkout, "composer/composer.h", [
         ("  void MoveCursorToEnd();",
@@ -426,7 +589,38 @@ def patch_checkout(checkout):
     edit(checkout, "composer/composer.cc", [
         ("void Composer::MoveCursorLeft() {", COMPOSER_PENDING + "void Composer::MoveCursorLeft() {"),
     ])
+    edit(checkout, "engine/engine_converter.h", [
+        ("  size_t segment_index_;", "  int fumiori_completion_id_ = -1;\n  size_t segment_index_;"),
+    ])
     edit(checkout, "engine/engine_converter.cc", [
+        ("using ::mozc::commands::Request;",
+         "bool IsLiveConversionSettingEnabled();\n"
+         "int FindFumioriCompletion(const composer::Composer&, const ConversionRequest&,\n"
+         "                          const ConverterInterface&, Segments*);\n\n"
+         "using ::mozc::commands::Request;"),
+        ("  // Copy current suggestions so that we can merge\n",
+         "  fumiori_completion_id_ = FindFumioriCompletion(composer, conversion_request,\n"
+         "                                                *converter_, &segments_);\n"
+         "  // Copy current suggestions so that we can merge\n"),
+        ("  state_ = SUGGESTION;\n  UpdateCandidateList();\n  candidate_list_visible_ = true;",
+         "  state_ = SUGGESTION;\n  UpdateCandidateList();\n"
+         "  candidate_list_visible_ = fumiori_completion_id_ < 0;"),
+        ("bool EngineConverter::PredictWithPreferences(\n    const composer::Composer& composer,\n    const ConversionPreferences& preferences) {",
+         "bool EngineConverter::PredictWithPreferences(\n    const composer::Composer& composer,\n    const ConversionPreferences& preferences) {\n"
+         "  if (IsLiveConversionSettingEnabled() && CheckState(SUGGESTION) && fumiori_completion_id_ >= 0 &&\n"
+         "      composer.GetCursor() == composer.GetLength() &&\n"
+         "      composer.GetPendingRomaji().empty() &&\n"
+         "      candidate_list_.MoveToId(fumiori_completion_id_)) {\n"
+         "    ResetResult();\n"
+         "    fumiori_completion_id_ = -1;\n"
+         "    state_ = PREDICTION;\n"
+         "    request_type_ = ConversionRequest::PREDICTION;\n"
+         "    UpdateSelectedCandidateIndex();\n"
+         "    candidate_list_visible_ = false;\n"
+         "    return true;\n"
+         "  }"),
+        ("void EngineConverter::ResetState() {\n",
+         "void EngineConverter::ResetState() {\n  fumiori_completion_id_ = -1;\n"),
         ("bool HasLiveConversionCandidateForSegments(\n"
          "    const Segments& segments, const composer::Composer& composer) {\n"
          "  return FindLiveConversionCandidateIndex(segments, composer) >= 0;\n}\n",
@@ -464,6 +658,14 @@ def patch_checkout(checkout):
          "        auto* preedit = output->mutable_preedit();\n"
          "        FillLiveConversionPreedit(candidate, composer, preedit);\n"
          "        FillInputStrip(composer, &candidate, preedit);\n"
+         "        if (preedit->has_input_strip() && fumiori_completion_id_ >= 0 &&\n"
+         "            fumiori_completion_id_ < segments_.conversion_segment(0).candidates_size()) {\n"
+         "          const auto& predicted = segments_.conversion_segment(0).candidate(fumiori_completion_id_);\n"
+         "          if (IsFumioriExtension(predicted, candidate.key, candidate.value)) {\n"
+         "            preedit->mutable_input_strip()->set_prediction_suffix(\n"
+         "                predicted.value.substr(candidate.value.size()));\n"
+         "          }\n"
+         "        }\n"
          "      } else {\n"
          "        FillPreedit(composer, output->mutable_preedit());\n"
          "      }"),
@@ -592,20 +794,20 @@ def patch_checkout(checkout):
          "  void UpdateInputStrip(const commands::RendererCommand& command);\n\n"
          "  std::unique_ptr<CandidateWindow> main_window_;"),
         ("  std::unique_ptr<InfolistWindow> infolist_window_;",
-         "  std::unique_ptr<InfolistWindow> infolist_window_;\n  InputStripWindow input_strip_;"),
+         "  std::unique_ptr<InfolistWindow> infolist_window_;\n  InputStripWindow input_strip_;\n  InputStripWindow inline_prediction_{true};"),
     ])
     edit(checkout, "renderer/win32/window_manager.cc", [
         ('#include "base/coordinates.h"',
          '#include "base/coordinates.h"\n#include "base/win32/input_strip_diagnostics.h"\n'
          '#include "base/win32/win_util.h"'),
         ("void WindowManager::AsyncHideAllWindows() {\n",
-         "void WindowManager::AsyncHideAllWindows() {\n  input_strip_.AsyncHide();\n"),
+         "void WindowManager::AsyncHideAllWindows() {\n  input_strip_.AsyncHide();\n  inline_prediction_.AsyncHide();\n"),
         ("void WindowManager::AsyncQuitAllWindows() {\n",
-         "void WindowManager::AsyncQuitAllWindows() {\n  input_strip_.AsyncClose();\n"),
+         "void WindowManager::AsyncQuitAllWindows() {\n  input_strip_.AsyncClose();\n  inline_prediction_.AsyncClose();\n"),
         ("void WindowManager::DestroyAllWindows() {\n",
-         "void WindowManager::DestroyAllWindows() {\n  input_strip_.Destroy();\n"),
+         "void WindowManager::DestroyAllWindows() {\n  input_strip_.Destroy();\n  inline_prediction_.Destroy();\n"),
         ("void WindowManager::HideAllWindows() {\n",
-         "void WindowManager::HideAllWindows() {\n  input_strip_.Hide();\n"),
+         "void WindowManager::HideAllWindows() {\n  input_strip_.Hide();\n  inline_prediction_.Hide();\n"),
         ("// TODO(yukawa): Refactor this method by making a new method in LayoutManager",
          "void WindowManager::UpdateLayout(const commands::RendererCommand& command) {\n"
          "  if (!command.visible()) {\n"

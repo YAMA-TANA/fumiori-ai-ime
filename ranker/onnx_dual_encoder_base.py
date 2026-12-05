@@ -699,13 +699,18 @@ class OnnxDualEncoderIMEReranker:
         suffix: str,
         reading: str,
         candidates: List[Dict[str, Any]],
+        *,
+        use_user_correction: bool = True,
     ) -> Optional[List[Dict[str, Any]]]:
         """Apply user corrections, user dictionary, custom instruction rules, and
         modeless width/English rules even when external sentence context is empty."""
         words = [str(c.get("text", c.get("word", ""))) for c in candidates]
         if not words:
             return None
-        user_preferred = self._lookup_user_correction(reading, prefix, words)
+        user_preferred = (
+            self._lookup_user_correction(reading, prefix, words)
+            if use_user_correction else None
+        )
         user_dict_preferred = (
             self._lookup_user_dictionary(reading, words) if user_preferred is None else None
         )

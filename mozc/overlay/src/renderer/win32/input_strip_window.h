@@ -10,7 +10,7 @@ namespace mozc::renderer::win32 {
 // A display-only window owned by the renderer thread.
 class InputStripWindow {
  public:
-  InputStripWindow() = default;
+  explicit InputStripWindow(bool prediction = false) : prediction_(prediction) {}
   ~InputStripWindow();
   InputStripWindow(const InputStripWindow&) = delete;
   InputStripWindow& operator=(const InputStripWindow&) = delete;
@@ -30,6 +30,8 @@ class InputStripWindow {
 
   HWND window_ = nullptr;
   int dpi_ = 96;
+  int font_size_ = 12;
+  const bool prediction_;
   commands::Preedit::InputStrip strip_;
 };
 

@@ -38,6 +38,62 @@ size_t SelectLiveCorrectionSegment(const Segments& segments) {
 
 FOCUS_TEST = r"""
 #ifdef _WIN32
+
+TEST_F(EngineConverterTest, FumioriCompletionPredictsOnlyTheTailAndTabAdoptsIt) {
+  const char* previous = std::getenv("YAMATANA_LIVE_CONVERSION");
+  struct RestoreLive {
+    std::string value;
+    ~RestoreLive() { _putenv_s("YAMATANA_LIVE_CONVERSION", value.c_str()); }
+  } restore{previous ? previous : ""};
+  _putenv_s("YAMATANA_LIVE_CONVERSION", "1");
+  config_->set_use_dictionary_suggest(true);
+  config_->set_use_realtime_conversion(true);
+  composer_->SetPreeditTextForTestOnly("ほんじつはどうもありがと");
+
+  Segments live;
+  AddSegmentWithSingleCandidate(&live, "ほんじつはどうもありがと", "本日はどうもありがと");
+  live.mutable_conversion_segment(0)->mutable_candidate(0)->attributes =
+      converter::Attribute::REALTIME_TOP;
+  FillT13Ns(&live, composer_.get());
+
+  Segments completion;
+  AddSegmentWithSingleCandidate(&completion, "ありがとうございます", "ありがとうございます");
+  completion.mutable_conversion_segment(0)->set_key("ありがと");
+
+  auto mock_converter = std::make_shared<MockConverter>();
+  EngineConverter engine(mock_converter, request_, config_);
+  EXPECT_CALL(*mock_converter, StartPrediction(_, _))
+      .WillOnce([&](const ConversionRequest& request, Segments* segments) {
+        EXPECT_EQ(request.key(), "ほんじつはどうもありがと");
+        *segments = live;
+        return true;
+      })
+      .WillOnce([&](const ConversionRequest& request, Segments* segments) {
+        EXPECT_EQ(request.key(), "ありがと");
+        EXPECT_EQ(request.context().preceding_text(), "本日はどうも");
+        *segments = completion;
+        return true;
+      });
+  ASSERT_TRUE(engine.Suggest(*composer_, Context::default_instance()));
+  commands::Output output;
+  engine.FillOutput(*composer_, &output);
+  ASSERT_TRUE(output.preedit().has_input_strip());
+  EXPECT_EQ(output.preedit().input_strip().prediction_suffix(), "うございます");
+  EXPECT_EQ(output.preedit().segment(0).value(), "本日はどうもありがと");
+  EXPECT_FALSE(output.has_result());
+  EXPECT_FALSE(output.has_candidate_window());
+
+  // The session maps Tab to PredictAndConvert. The already-rendered
+  // candidate must be accepted without a new prediction request.
+  EXPECT_CALL(*mock_converter, StartPredictionWithPreviousSuggestion(_, _, _)).Times(0);
+  ASSERT_TRUE(engine.Predict(*composer_));
+  output.Clear();
+  engine.FillOutput(*composer_, &output);
+  EXPECT_EQ(output.preedit().segment(0).value(), "本日はどうもありがとうございます");
+  EXPECT_FALSE(output.has_result());
+  EXPECT_FALSE(output.preedit().has_input_strip());
+}
+
 TEST_F(EngineConverterTest, LiveCorrectionSelectsAnAmbiguousInteriorSegment) {
   const char* previous = std::getenv("YAMATANA_LIVE_CONVERSION");
   const std::string saved = previous ? previous : "";

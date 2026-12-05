@@ -6,6 +6,9 @@ on:
       - 'mozc/overlay/src/rewriter/**'
       - 'scripts/prepare_mozc_source.ps1'
       - 'scripts/patch_mozc_input_features.py'
+      - 'scripts/patch_mozc_input_strip.py'
+      - 'scripts/patch_mozc_live_focus.py'
+      - 'mozc/overlay/src/renderer/win32/**'
       - '.github/workflows/mozc-rewriter-ci.yml'
   workflow_dispatch:
 
@@ -41,7 +44,7 @@ jobs:
         run: |
           Push-Location build/mozc-src/src
           try {
-            bazelisk test //rewriter:ai_rewriter_test //rewriter:fumiori_english_test //rewriter:fumiori_typo_corrector_test //rewriter:language_aware_rewriter_test //prediction:predictor_test //engine:engine_converter_test //session:session_test --config=release_build --platforms=//:windows-x86_64
+            bazelisk test //rewriter:ai_rewriter_test //rewriter:fumiori_english_test //rewriter:fumiori_typo_corrector_test //rewriter:language_aware_rewriter_test //prediction:predictor_test //engine:engine_converter_test //session:session_test //renderer/win32:input_strip_window_test --config=release_build --platforms=//:windows-x86_64
             if ($LASTEXITCODE -ne 0) { throw 'Mozc AI rewriter test failed' }
           } finally {
             Pop-Location
