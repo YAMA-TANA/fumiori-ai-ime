@@ -64,7 +64,8 @@ TEST(InputStripWindowTest, FollowsCaretWithoutActivatingAndHidesOnEmptyInput) {
   const RECT caret{120, 100, 120, 123};
   const RECT initial = window.Update(reading, caret, work, 96);
   EXPECT_EQ(initial.left, caret.left);
-  EXPECT_GT(initial.top, caret.bottom);
+  EXPECT_LT(initial.bottom, caret.top);
+  EXPECT_LE(initial.bottom - initial.top, 20);
   const HWND handle = FindWindowW(L"FumioriInputStrip", nullptr);
   ASSERT_NE(handle, nullptr);
   EXPECT_TRUE(IsWindowVisible(handle));
@@ -82,6 +83,28 @@ TEST(InputStripWindowTest, FollowsCaretWithoutActivatingAndHidesOnEmptyInput) {
   const RECT empty = window.Update({}, caret, work, 96);
   EXPECT_TRUE(IsRectEmpty(&empty));
   EXPECT_FALSE(IsWindowVisible(handle));
+}
+
+TEST(InputStripWindowTest, CompactReadingHandlesLongInputAndPendingRomaji) {
+  InputStripWindow window;
+  commands::Preedit::InputStrip reading;
+  const RECT work{0, 0, 800, 600};
+  const RECT anchor{100, 200, 120, 223};
+  reading.set_reading("に");
+  reading.set_pending_romaji("h");
+  const RECT short_bounds = window.Update(reading, anchor, work, 96);
+  EXPECT_EQ(short_bounds.left, anchor.left);
+  EXPECT_LT(short_bounds.right - short_bounds.left, 50);
+  EXPECT_LT(short_bounds.bottom, anchor.top);
+  std::string long_reading;
+  for (int i = 0; i < 100; ++i) long_reading += "にほんご";
+  reading.set_reading(long_reading);
+  const RECT long_bounds = window.Update(reading, anchor, work, 144);
+  EXPECT_FALSE(IsRectEmpty(&long_bounds));
+  EXPECT_GE(long_bounds.left, work.left);
+  EXPECT_LE(long_bounds.right, work.right);
+  EXPECT_LT(long_bounds.bottom, anchor.top);
+  EXPECT_GT(long_bounds.bottom - long_bounds.top, short_bounds.bottom - short_bounds.top);
 }
 
 TEST(InputStripWindowTest, FindsRoomBesideCandidateWindow) {

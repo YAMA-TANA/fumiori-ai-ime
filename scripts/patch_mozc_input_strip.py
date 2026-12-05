@@ -182,13 +182,15 @@ void UpdateInputStrip(TipTextService* text_service, ITfContext* context,
     cached = {};
   }
 
-  RECT rect{};
-  const bool caret = view && ReadInputStripCaret(context, cookie, view.get(), &rect);
-  if (!caret) rect = composition_anchor;
+  // Anchor the reading to the beginning of the live composition rather
+  // than chasing the caret on each keystroke.
+  RECT rect = composition_anchor;
+  const bool composition = rect.bottom > rect.top;
+  if (!composition && view) ReadInputStripCaret(context, cookie, view.get(), &rect);
   if (rect.bottom > rect.top) {
     if (has_bounds) cached = {gui.hwndFocus, revision, bounds, rect};
     SetInputStripAnchor(rect, app_info);
-    InputStripDebug(caret ? L"TSF caret anchor" : L"TSF composition anchor");
+    InputStripDebug(composition ? L"TSF composition anchor" : L"TSF caret anchor");
     return;
   }
 
@@ -204,22 +206,10 @@ void UpdateInputStrip(TipTextService* text_service, ITfContext* context,
     SetInputStripAnchor(rect, app_info);
     InputStripDebug(L"Win32 caret anchor");
   } else {
-    POINT edge{document_bounds.left, document_bounds.bottom};
-    if (FAILED(bounds_result)) {
-      RECT client{};
-      if (!::GetClientRect(gui.hwndFocus, &client) || ::IsRectEmpty(&client)) {
-        InputStripDebug(L"TSF no anchor; waiting for layout", bounds_result);
-        return;
-      }
-      edge = {client.left, client.bottom};
-      if (!::ClientToScreen(gui.hwndFocus, &edge)) {
-        InputStripDebug(L"Win32 input window position unavailable");
-        return;
-      }
-    }
-    SetInputStripAnchor({edge.x, edge.y - 1, edge.x, edge.y}, app_info);
-    InputStripDebug(SUCCEEDED(bounds_result) ? L"TSF document edge anchor"
-                                            : L"Win32 input window edge anchor");
+    // A document edge is not a text position. Wait for a valid layout
+    // rather than displaying the reading somewhere unrelated to the input.
+    app_info->set_show_input_strip(false);
+    InputStripDebug(L"TSF no text anchor; waiting for layout", bounds_result);
   }
 }
 
