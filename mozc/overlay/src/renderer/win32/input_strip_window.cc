@@ -16,13 +16,14 @@ namespace mozc::renderer::win32 {
 namespace {
 
 constexpr wchar_t kStripClass[] = L"FumioriInputStrip";
+constexpr wchar_t kPredictionClass[] = L"FumioriInlinePrediction";
 constexpr int kFontSize = 12;
 constexpr int kHeight = 19;
 constexpr int kPadding = 3;
 
-wil::unique_hfont ReadingFont(int dpi) {
+wil::unique_hfont ReadingFont(int dpi, int font_size) {
   return wil::unique_hfont(CreateFontW(
-      -MulDiv(kFontSize, dpi, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE,
+      -MulDiv(font_size, dpi, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE,
       FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
       CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Yu Gothic UI"));
 }
@@ -106,13 +107,13 @@ bool InputStripWindow::Create() {
   WNDCLASSW window_class{};
   window_class.lpfnWndProc = WindowProc;
   window_class.hInstance = instance;
-  window_class.lpszClassName = kStripClass;
+  window_class.lpszClassName = prediction_ ? kPredictionClass : kStripClass;
   if (!RegisterClassW(&window_class) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
     return false;
   }
   window_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE |
                                  WS_EX_LAYERED | WS_EX_TRANSPARENT,
-                            kStripClass, L"", WS_POPUP | WS_DISABLED, 0, 0, 0, 0,
+                            window_class.lpszClassName, L"", WS_POPUP | WS_DISABLED, 0, 0, 0, 0,
                             nullptr, nullptr, instance, this);
   if (window_) SetLayeredWindowAttributes(window_, 0, 255, LWA_ALPHA);
   return window_ != nullptr;
@@ -136,22 +137,34 @@ RECT InputStripWindow::Update(const commands::Preedit::InputStrip& strip,
   const auto px = [this](int dip) { return MulDiv(dip, dpi_, 96); };
   const auto reading = ::mozc::win32::Utf8ToWide(strip.reading() + strip.pending_romaji());
   wil::unique_hdc dc(CreateCompatibleDC(nullptr));
-  const auto font = ReadingFont(dpi_);
-  int measured = px(kFontSize) * static_cast<int>(std::min<size_t>(length, 4096));
+  font_size_ = prediction_ ? std::clamp(MulDiv(caret.bottom - caret.top, 96, dpi_) * 4 / 5, 10, 32) : kFontSize;
+  const auto font = ReadingFont(dpi_, font_size_);
+  int measured = px(font_size_) * static_cast<int>(std::min<size_t>(length, 4096));
   if (dc && font) {
     const HGDIOBJ previous = SelectObject(dc.get(), font.get());
     measured = Measure(dc.get(), reading);
     if (previous) SelectObject(dc.get(), previous);
   }
-  const int width = std::min<int>(work_area.right - work_area.left,
-                                 std::max(px(12), measured + px(kPadding * 2)));
-  const int height = px(kHeight);
-  if (width < px(12) || height > work_area.bottom - work_area.top) {
+  const int padding = prediction_ ? 0 : px(kPadding * 2);
+  const LONG prediction_left = std::max(caret.right, work_area.left);
+  const int available = prediction_ ? work_area.right - prediction_left :
+                                      work_area.right - work_area.left;
+  const int width = std::min(available, std::max(px(12), measured + padding));
+  const int height = prediction_ ? caret.bottom - caret.top : px(kHeight);
+  if (width < px(12) || height <= 0 || height > work_area.bottom - work_area.top) {
     InputStripDebug(L"Renderer insufficient space for strip");
     Hide();
     return {};
   }
-  const RECT bounds = PositionStrip(caret, work_area, width, height, px(2), candidate);
+  const RECT bounds = prediction_
+      ? RECT{prediction_left, caret.top, prediction_left + width, caret.bottom}
+      : PositionStrip(caret, work_area, width, height, px(2), candidate);
+  RECT overlap{};
+  if (prediction_ && (bounds.top < work_area.top || bounds.bottom > work_area.bottom ||
+                      (candidate && IntersectRect(&overlap, &bounds, candidate)))) {
+    Hide();
+    return {};
+  }
   strip_ = strip;
   if (!SetWindowPos(window_, HWND_TOPMOST, bounds.left, bounds.top, width, height,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
@@ -188,21 +201,25 @@ void InputStripWindow::Paint(HDC dc, const RECT& client) const {
       (contrast.dwFlags & HCF_HIGHCONTRASTON);
   const COLORREF background = GetSysColor(COLOR_WINDOW);
   const COLORREF foreground = GetSysColor(COLOR_WINDOWTEXT);
-  const auto muted_channel = [](int ink, int bg) { return (ink * 7 + bg * 3) / 10; };
+  const int strength = prediction_ ? 4 : 7;
+  const auto muted_channel = [strength](int ink, int bg) {
+    return (ink * strength + bg * (10 - strength)) / 10;
+  };
   const COLORREF muted = system_colors ? foreground : RGB(
       muted_channel(GetRValue(foreground), GetRValue(background)),
       muted_channel(GetGValue(foreground), GetGValue(background)),
       muted_channel(GetBValue(foreground), GetBValue(background)));
   Fill(dc, client, background);
   SetBkMode(dc, TRANSPARENT);
-  const auto font = ReadingFont(dpi_);
+  const auto font = ReadingFont(dpi_, font_size_);
   const HGDIOBJ old = font ? SelectObject(dc, font.get()) : nullptr;
-  const int padding = px(kPadding);
+  const int padding = prediction_ ? 0 : px(kPadding);
   const int available = std::max(0, static_cast<int>(client.right) - padding * 2);
   const std::string reading = strip_.reading() + strip_.pending_romaji();
-  const auto visible = VisibleReading(dc, reading, available);
+  const auto visible = prediction_ ? ::mozc::win32::Utf8ToWide(reading)
+                                   : VisibleReading(dc, reading, available);
   Text(dc, {padding, 0, client.right - padding, client.bottom},
-       visible, muted, DT_LEFT);
+       visible, muted, DT_LEFT | (prediction_ ? DT_END_ELLIPSIS : 0));
   if (old) SelectObject(dc, old);
 }
 

@@ -107,6 +107,21 @@ TEST(InputStripWindowTest, CompactReadingHandlesLongInputAndPendingRomaji) {
   EXPECT_GT(long_bounds.bottom - long_bounds.top, short_bounds.bottom - short_bounds.top);
 }
 
+TEST(InputStripWindowTest, PredictionIsInlineAndDoesNotMoveToAnotherLine) {
+  InputStripWindow ghost(true);
+  commands::Preedit::InputStrip data;
+  data.set_reading("うございます");
+  const RECT work{0, 0, 1000, 600};
+  const RECT caret{250, 100, 251, 123};
+  const RECT bounds = ghost.Update(data, caret, work, 96);
+  EXPECT_EQ(bounds.left, caret.right);
+  EXPECT_EQ(bounds.top, caret.top);
+  EXPECT_EQ(bounds.bottom, caret.bottom);
+  EXPECT_NE(FindWindowW(L"FumioriInlinePrediction", nullptr), nullptr);
+  const RECT empty = ghost.Update({}, caret, work, 96);
+  EXPECT_TRUE(IsRectEmpty(&empty));
+}
+
 TEST(InputStripWindowTest, FindsRoomBesideCandidateWindow) {
   InputStripWindow window;
   commands::Preedit::InputStrip reading;
