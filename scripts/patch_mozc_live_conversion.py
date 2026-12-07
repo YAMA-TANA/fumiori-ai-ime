@@ -226,9 +226,20 @@ def patch_checkout(checkout: Path) -> None:
             "    const int live_idx = FindLiveConversionCandidateIndex(segments_, composer);\n"
             "    if (live_idx >= 0) {\n"
             "      size_t consumed_key_size = 0;\n"
-            "      if (CommitSuggestionByIndex(static_cast<size_t>(live_idx), composer,\n"
-            "                                  context, &consumed_key_size)) {\n"
+            "      if (CommitSuggestionById(live_idx, composer, context, &consumed_key_size)) {\n"
             "        return;\n"
+            "      }\n"
+            "      const std::string& target_val =\n"
+            "          segments_.conversion_segment(0).candidate(static_cast<size_t>(live_idx)).value;\n"
+            "      for (size_t ci = 0; ci < candidate_list_.size(); ++ci) {\n"
+            "        const int cid = candidate_list_.candidate(ci).id();\n"
+            "        if (cid >= 0 && static_cast<size_t>(cid) < segments_.conversion_segment(0).candidates_size() &&\n"
+            "            segments_.conversion_segment(0).candidate(static_cast<size_t>(cid)).value == target_val) {\n"
+            "          if (CommitSuggestionById(cid, composer, context, &consumed_key_size)) {\n"
+            "            return;\n"
+            "          }\n"
+            "          break;\n"
+            "        }\n"
             "      }\n"
             "    }\n"
             "  }\n",
@@ -326,6 +337,111 @@ def patch_checkout(checkout: Path) -> None:
         )
         pred_path.write_text(pred_text, encoding="utf-8", newline="\n")
         print("MOZC_PREDICTOR_REALTIME_SLOT_PATCH_PASS")
+
+    # 4. Ensure DictionaryPredictor::RerankAndFilterResults never drops exact-key
+    # REALTIME_TOP candidates behind prefix completions during Desktop SUGGESTION.
+    dp_path = checkout / "src/prediction/dictionary_predictor.cc"
+    dp_text = dp_path.read_text(encoding="utf-8")
+    if "YAMATANA_KEEP_REALTIME_TOP" not in dp_text:
+        dp_text = replace_once(
+            dp_text,
+            "  // Instead of sorting all the results, we construct a heap.\n"
+            "  // This is done in linear time and\n"
+            "  // we can pop as many results as we need efficiently.\n"
+            "  std::make_heap(results.begin(), results.end(),\n",
+            "  // YAMATANA_KEEP_REALTIME_TOP: Preserve the exact-key REALTIME_TOP\n"
+            "  // (or exact-key REALTIME) conversion candidate during Desktop\n"
+            "  // SUGGESTION so prefix-completion unigrams never starve live\n"
+            "  // conversion on short 2-4 char Sino-Japanese readings.\n"
+            "  std::optional<Result> guaranteed_realtime_top;\n"
+            "  const bool keep_realtime_top =\n"
+            "      request.config().use_realtime_conversion() &&\n"
+            "      request.request_type() == ConversionRequest::SUGGESTION &&\n"
+            "      !request.key().empty();\n"
+            "  if (keep_realtime_top) {\n"
+            "    const Result* fallback_rt = nullptr;\n"
+            "    for (const Result& r : results) {\n"
+            "      if (r.removed || r.value.empty() || r.key != request.key()) continue;\n"
+            "      if (r.attributes & Attribute::REALTIME_TOP) {\n"
+            "        guaranteed_realtime_top = r;\n"
+            "        break;\n"
+            "      }\n"
+            "      if ((r.attributes & Attribute::REALTIME_CONVERSION) &&\n"
+            "          (fallback_rt == nullptr || r.cost < fallback_rt->cost)) {\n"
+            "        fallback_rt = &r;\n"
+            "      }\n"
+            "    }\n"
+            "    if (!guaranteed_realtime_top.has_value() && fallback_rt != nullptr) {\n"
+            "      guaranteed_realtime_top = *fallback_rt;\n"
+            "    }\n"
+            "  }\n\n"
+            "  // Instead of sorting all the results, we construct a heap.\n"
+            "  // This is done in linear time and\n"
+            "  // we can pop as many results as we need efficiently.\n"
+            "  std::make_heap(results.begin(), results.end(),\n",
+            "DictionaryPredictor::RerankAndFilterResults capture realtime top",
+        )
+        dp_text = replace_once(
+            dp_text,
+            "    final_results.emplace_back(std::move(result));\n"
+            "  }\n\n"
+            "  MaybeApplyPostCorrection(request, final_results);\n",
+            "    final_results.emplace_back(std::move(result));\n"
+            "  }\n\n"
+            "  if (guaranteed_realtime_top.has_value()) {\n"
+            "    bool has_exact_rt = false;\n"
+            "    for (const Result& r : final_results) {\n"
+            "      if (r.key == request.key() &&\n"
+            "          ((r.attributes & Attribute::REALTIME_TOP) ||\n"
+            "           (r.attributes & Attribute::REALTIME_CONVERSION))) {\n"
+            "        has_exact_rt = true;\n"
+            "        break;\n"
+            "      }\n"
+            "    }\n"
+            "    if (!has_exact_rt) {\n"
+            "      bool merged = false;\n"
+            "      for (Result& r : final_results) {\n"
+            "        if (r.key == request.key() && r.value == guaranteed_realtime_top->value) {\n"
+            "          r.attributes |= Attribute::REALTIME_TOP | Attribute::REALTIME_CONVERSION;\n"
+            "          merged = true;\n"
+            "          break;\n"
+            "        }\n"
+            "      }\n"
+            "      if (!merged) {\n"
+            "        if (final_results.size() < max_candidates_size ||\n"
+            "            final_results.empty()) {\n"
+            "          final_results.emplace_back(std::move(*guaranteed_realtime_top));\n"
+            "        } else {\n"
+            "          final_results.back() = std::move(*guaranteed_realtime_top);\n"
+            "        }\n"
+            "      }\n"
+            "    }\n"
+            "  }\n\n"
+            "  MaybeApplyPostCorrection(request, final_results);\n",
+            "DictionaryPredictor::RerankAndFilterResults retain realtime top",
+        )
+        dp_path.write_text(dp_text, encoding="utf-8", newline="\n")
+        print("MOZC_DICTIONARY_PREDICTOR_REALTIME_TOP_PATCH_PASS")
+
+    # 5. Never suppress exact-key REALTIME_TOP live conversion via bad-suggestion filter.
+    rf_path = checkout / "src/prediction/result_filter.cc"
+    rf_text = rf_path.read_text(encoding="utf-8")
+    if "YAMATANA_SKIP_FILTER_REALTIME_TOP" not in rf_text:
+        rf_text = replace_once(
+            rf_text,
+            "  if (include_exact_key) {\n",
+            "  // YAMATANA_SKIP_FILTER_REALTIME_TOP: An exact-key REALTIME_TOP\n"
+            "  // candidate is the converter/AI conversion of what the user typed,\n"
+            "  // never an unsolicited completion suggestion.\n"
+            "  if ((result.attributes & Attribute::REALTIME_TOP) &&\n"
+            "      result.key == request_key) {\n"
+            "    return kSkipFilter;\n"
+            "  }\n\n"
+            "  if (include_exact_key) {\n",
+            "ResultFilter::SelectSuggestionFilterStrategies skip realtime top",
+        )
+        rf_path.write_text(rf_text, encoding="utf-8", newline="\n")
+        print("MOZC_RESULT_FILTER_REALTIME_TOP_PATCH_PASS")
 
 
 def main() -> None:

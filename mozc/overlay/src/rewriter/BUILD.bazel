@@ -75,6 +75,10 @@ mozc_cc_library(
     name = "ai_ranker_client",
     srcs = ["ai_ranker_client.cc"],
     hdrs = ["ai_ranker_client.h"],
+    visibility = [
+        "//converter:__pkg__",
+        "//rewriter:__pkg__",
+    ],
 )
 
 mozc_cc_binary(

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import logging
+import os
 import threading
 from collections import OrderedDict
 import json
@@ -42,6 +43,7 @@ try:
     from ranker.scoring import (
         should_block_katakana_demotion,
         should_protect_hiragana_mozc_top,
+        should_protect_numeric_mozc_top,
         english_continuation,
         contextual_english_evidence,
         is_ambiguous_english,
@@ -67,6 +69,11 @@ except Exception:  # Lightweight unit-test stubs may omit ranker.scoring.
 
     def should_protect_hiragana_mozc_top(
         winner_text: str, mozc_top_text: str, reading: str, following_text: str = ""
+    ) -> bool:
+        return False
+
+    def should_protect_numeric_mozc_top(
+        winner_text: str, mozc_top_text: str, reading: str = ""
     ) -> bool:
         return False
 
@@ -190,15 +197,59 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
     for interactive latency and avoids claiming full global semantics.
     """
 
+    multislot_rank_prior = 0.004
+    multislot_log_rank_prior = 0.004
+    multislot_cost_weight = 0.008
+    multislot_wcost_weight = 0.012
+    multislot_cost_clip = 8.0
+    multislot_history_bonus = 0.015
+    multislot_explicit_margin = 0.025
+    multislot_realtime_margin = 0.04
+    multislot_realtime_context_margin = 0.010
+    multislot_realtime_max_inline_encode = 8
+    multislot_hysteresis_min_margin = 0.03
+    multislot_hysteresis_delta = 0.02
+    enable_collocation_bonus = True
+    enable_conditional_twopass = True
+    twopass_high_margin = 0.06
+    twopass_low_margin = 0.035
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._multislot_cache = OrderedDict()
-        self.multislot_rank_prior = 0.008
+        self._live_hysteresis: OrderedDict[tuple[str, tuple[str, ...]], list[tuple[str, float]]] = OrderedDict()
+        self.multislot_rank_prior = 0.004
+        self.multislot_log_rank_prior = 0.004
+        self.multislot_cost_weight = 0.008
+        self.multislot_wcost_weight = 0.012
+        self.multislot_cost_clip = 8.0
         # Learned corrections lack right context: treat them as a bounded prior,
         # not a hard override. Explicit user dictionary/custom rules stay strong.
         self.multislot_history_bonus = 0.015
         self.multislot_explicit_margin = 0.025
         self.multislot_realtime_margin = 0.04
+        self.multislot_realtime_context_margin = 0.010
+        self.multislot_realtime_max_inline_encode = 8
+        self.multislot_hysteresis_min_margin = 0.03
+        self.multislot_hysteresis_delta = 0.02
+        env_colloc = os.environ.get("YAMATANA_COLLOCATION_BONUS", "").strip().lower()
+        if env_colloc in {"0", "false", "no", "off"}:
+            self.enable_collocation_bonus = False
+        elif env_colloc in {"1", "true", "yes", "on"}:
+            self.enable_collocation_bonus = True
+        else:
+            self.enable_collocation_bonus = bool(
+                getattr(self, "settings", {}).get("enable_collocation_bonus", True)
+            )
+        env_twopass = os.environ.get("YAMATANA_CONDITIONAL_TWOPASS", "").strip().lower()
+        if env_twopass in {"0", "false", "no", "off"}:
+            self.enable_conditional_twopass = False
+        elif env_twopass in {"1", "true", "yes", "on"}:
+            self.enable_conditional_twopass = True
+        else:
+            self.enable_conditional_twopass = bool(
+                getattr(self, "settings", {}).get("enable_conditional_twopass", True)
+            )
         if getattr(self, "model_architecture", "v1") == "v2-multislot":
             self._load_multislot_calibration()
         # Coalesce concurrent prefetch/Space requests for the same context.
@@ -221,6 +272,18 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
             return
         (self.multislot_rank_prior, self.multislot_explicit_margin,
          self.multislot_realtime_margin) = values
+        self.multislot_realtime_context_margin = min(
+            self.multislot_realtime_margin,
+            max(self.multislot_explicit_margin, float(calibration.get("realtime_context_margin", 0.008))),
+        )
+        if isinstance(calibration.get("cost_weight"), (int, float)) and 0 <= calibration["cost_weight"] <= 0.1:
+            self.multislot_cost_weight = float(calibration["cost_weight"])
+        if isinstance(calibration.get("wcost_weight"), (int, float)) and 0 <= calibration["wcost_weight"] <= 0.1:
+            self.multislot_wcost_weight = float(calibration["wcost_weight"])
+        if isinstance(calibration.get("cost_clip"), (int, float)) and 0 < calibration["cost_clip"] <= 30.0:
+            self.multislot_cost_clip = float(calibration["cost_clip"])
+        if isinstance(calibration.get("log_rank_prior"), (int, float)) and 0 <= calibration["log_rank_prior"] <= 0.2:
+            self.multislot_log_rank_prior = float(calibration["log_rank_prior"])
 
     def _joint_context_vectors(self, queries: Sequence[str]):
         with self._joint_context_lock:
@@ -266,6 +329,151 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
         if getattr(self, "model_architecture", "") == "v2-multislot":
             return self._decode_multislot(request, realtime=True)
         return self._decode_joint_batch(request, cache_only=True)
+
+    def rank_paths(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        """Score competing Mozc segmentation paths (path 0 = Mozc 1-best).
+
+        Fast path: evaluates only path 0 first (populating the shared multi-slot
+        cache so the subsequent rank_batch call gets a 0ms cache hit). If every
+        non-punctuation segment of path 0 already aligns well (min_dot >= 0.36),
+        returns path 0 immediately without scoring alternative paths.
+        """
+        req_id = str(request.get("request_id", "paths"))
+        paths = request.get("paths") or []
+        if len(paths) < 2 or getattr(self, "model_architecture", "") != "v2-multislot":
+            first_id = str(paths[0]["id"]) if paths else "p0"
+            return {"request_id": req_id, "ok": True, "winner_id": first_id}
+
+        limit = self.context_chars if self.context_enabled else 0
+        before = str(request.get("preceding_text", ""))
+        after = str(request.get("following_text", ""))
+        before = before[-limit:] if limit else ""
+        after = after[:limit] if limit else ""
+        punct = set("、。！？,.!?:;・「」『』（）()[]【】…ー-")
+
+        def _seg_cands(seg: Dict[str, Any]) -> list[str]:
+            cands = [str(c) for c in (seg.get("cands") or ()) if c]
+            sf = str(seg.get("text", ""))
+            if sf and sf not in cands:
+                cands.insert(0, sf)
+            return cands[:4]
+
+        def _score_one(path: Dict[str, Any], embeddings: Dict[str, np.ndarray]) -> tuple[float, float]:
+            segs = path.get("segments") or []
+            readings = tuple(str(s.get("read", "")) for s in segs)
+            key = (before, readings, after)
+            with self._cache_lock:
+                slot_vecs = self._multislot_cache.get(key)
+                if slot_vecs is not None:
+                    self._multislot_cache.move_to_end(key)
+            if slot_vecs is None:
+                slot_vecs = self.encode_slots(before, readings, after)
+                with self._cache_lock:
+                    self._multislot_cache[key] = slot_vecs
+                    if len(self._multislot_cache) > 128:
+                        self._multislot_cache.popitem(last=False)
+            dots: list[float] = []
+            weights: list[float] = []
+            min_dot = 1.0
+            for vec, rd, seg in zip(slot_vecs, readings, segs):
+                cands = _seg_cands(seg)
+                if not cands or all(ch in punct for ch in cands[0]):
+                    continue
+                best_d = -1.0
+                for c_idx, sf in enumerate(cands):
+                    emb = embeddings.get(sf)
+                    if emb is None:
+                        continue
+                    # Small rank tie-breaker (-0.01 * idx) while letting the best
+                    # lexical candidate under this segmentation shine (e.g. すを -> 巣を).
+                    d = float(vec @ emb) - 0.008 * c_idx
+                    if d > best_d:
+                        best_d = d
+                if best_d <= -0.99:
+                    continue
+                w = float(max(1, len(rd)))
+                dots.append(best_d)
+                weights.append(w)
+                if len(rd) >= 2 and best_d < min_dot:
+                    min_dot = best_d
+            if not dots:
+                return 0.0, 0.0
+            if min_dot == 1.0:
+                min_dot = min(dots)
+            wmean = sum(d * w for d, w in zip(dots, weights)) / max(1.0, sum(weights))
+            return wmean, min_dot
+
+        # 1. Fast path: score only p0 first.
+        p0 = paths[0]
+        p0_surfaces = list(dict.fromkeys(
+            sf for s in (p0.get("segments") or []) for sf in _seg_cands(s)
+        ))
+        emb0 = self._multislot_candidate_embeddings(p0_surfaces, max_inline_encode=24)
+        wmean0, min_dot0 = _score_one(p0, emb0)
+        if min_dot0 >= 0.30:
+            return {"request_id": req_id, "ok": True, "winner_id": str(p0["id"])}
+
+        # Filter out phonotactically invalid alternative paths (e.g. a segment
+        # starting with っ/ゃ/ゅ/ょ/ん/ー like 非|っちゃく or はっ|ちゅう).
+        bad_heads = set("っゃゅょぁぃぅぇぉんーッャュョァィゥェォン")
+        valid_alts = [
+            path for path in paths[1:]
+            if not any((str(s.get("read", ""))[:1] in bad_heads) for s in (path.get("segments") or []))
+        ]
+        if not valid_alts:
+            return {"request_id": req_id, "ok": True, "winner_id": str(p0["id"])}
+
+        # 2. Anomaly detected (weakest segment dot < 0.30): score valid alt paths in ONE batched ONNX call.
+        all_surfaces = list(dict.fromkeys(
+            sf
+            for path in valid_alts
+            for s in (path.get("segments") or [])
+            for sf in _seg_cands(s)
+        ))
+        emb_all = dict(emb0)
+        missing_surfaces = [s for s in all_surfaces if s not in emb_all]
+        if missing_surfaces:
+            emb_all.update(self._multislot_candidate_embeddings(missing_surfaces, max_inline_encode=64))
+
+        # Batch-encode all uncached alternative paths in one forward pass.
+        uncached_keys: list[tuple[str, tuple[str, ...], str]] = []
+        seen_uncached: set[tuple[str, tuple[str, ...], str]] = set()
+        for path in valid_alts:
+            readings = tuple(str(s.get("read", "")) for s in (path.get("segments") or []))
+            key = (before, readings, after)
+            with self._cache_lock:
+                hit = key in self._multislot_cache
+            if not hit and key not in seen_uncached:
+                seen_uncached.add(key)
+                uncached_keys.append(key)
+        if uncached_keys:
+            batch_vecs = self.encode_slots_batch(uncached_keys)
+            with self._cache_lock:
+                for key, vecs in zip(uncached_keys, batch_vecs):
+                    self._multislot_cache[key] = vecs
+                    self._multislot_cache.move_to_end(key)
+                    if len(self._multislot_cache) > 128:
+                        self._multislot_cache.popitem(last=False)
+
+        cost0 = int(p0.get("cost", 0) or 0)
+        score0 = 0.65 * wmean0 + 0.35 * min_dot0
+        best_id = str(p0["id"])
+        best_score = score0
+        best_min_dot = min_dot0
+        for path in valid_alts:
+            wm, md = _score_one(path, emb_all)
+            delta_cost = max(0.0, min(8.0, (int(path.get("cost", cost0) or cost0) - cost0) / 1000.0))
+            sc = 0.65 * wm + 0.35 * md - 0.008 * delta_cost
+            if sc > best_score:
+                best_score = sc
+                best_min_dot = md
+                best_id = str(path["id"])
+
+        # Strict safety gate: only switch boundaries if BOTH combined score and
+        # weakest-link segment alignment improve substantially.
+        if best_id != str(p0["id"]) and (best_score - score0) >= 0.045 and (best_min_dot - min_dot0) >= 0.10:
+            return {"request_id": req_id, "ok": True, "winner_id": best_id}
+        return {"request_id": req_id, "ok": True, "winner_id": str(p0["id"])}
 
     def record_feedback_batch(self, request: Dict[str, Any]) -> Dict[str, Any]:
         """Learn explicit human corrections from commit feedback."""
@@ -343,6 +551,80 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
             ],
         }
 
+    def _multislot_candidate_prior(self, candidates: Sequence[Dict[str, Any]], rank: int) -> float:
+        """Compute Mozc Bayesian log-prior penalty using cost, wcost, and rank."""
+        if rank <= 0:
+            return 0.0
+        cand = candidates[rank]
+        top_cost = candidates[0].get("cost")
+        cand_cost = cand.get("cost")
+        top_wcost = candidates[0].get("wcost")
+        cand_wcost = cand.get("wcost")
+        # Supplemental deterministic candidates (spoken numerals, IT acronyms) omit
+        # cost/wcost while rank-0 has real Mozc costs; do not penalize them as tail ranks.
+        if cand_cost is None and cand_wcost is None and isinstance(top_cost, int):
+            return 0.0
+        prior = self.multislot_log_rank_prior * math.log1p(rank)
+        if (
+            self.multislot_cost_weight > 0.0
+            and isinstance(top_cost, int)
+            and isinstance(cand_cost, int)
+        ):
+            delta_cost = max(0.0, min(self.multislot_cost_clip, (cand_cost - top_cost) / 1000.0))
+            prior += self.multislot_cost_weight * delta_cost
+        if (
+            self.multislot_wcost_weight > 0.0
+            and isinstance(top_wcost, int)
+            and isinstance(cand_wcost, int)
+        ):
+            delta_wcost = max(0.0, min(self.multislot_cost_clip, (cand_wcost - top_wcost) / 1000.0))
+            prior += self.multislot_wcost_weight * delta_wcost
+        return prior
+
+    def _lookup_live_hysteresis(
+        self, before: str, readings: tuple[str, ...]
+    ) -> dict[int, tuple[str, float]]:
+        """Find previously stable decisions for unchanged leading segments."""
+        history = getattr(self, "_live_hysteresis", None)
+        if not readings or history is None:
+            return {}
+        with self._cache_lock:
+            best_prefix_len = 0
+            best_decisions: list[tuple[str, float]] = []
+            for (prev_before, prev_readings), decisions in reversed(history.items()):
+                if prev_before != before:
+                    continue
+                if len(prev_readings) > len(readings):
+                    continue
+                common = 0
+                limit = min(len(prev_readings), len(readings))
+                while common < limit and prev_readings[common] == readings[common]:
+                    common += 1
+                # Only reuse decisions from segments strictly before the growing tail
+                # (or exact-same readings when a duplicate refresh fires).
+                stable_end = common if prev_readings == readings else min(common, len(readings) - 1)
+                if stable_end > best_prefix_len:
+                    best_prefix_len = stable_end
+                    best_decisions = decisions[:stable_end]
+        return {
+            idx: item
+            for idx, item in enumerate(best_decisions)
+            if item[1] >= self.multislot_hysteresis_min_margin
+        }
+
+    def _record_live_hysteresis(
+        self, before: str, readings: tuple[str, ...], decisions: list[tuple[str, float]]
+    ) -> None:
+        history = getattr(self, "_live_hysteresis", None)
+        if not readings or history is None:
+            return
+        key = (before, readings)
+        with self._cache_lock:
+            history[key] = decisions
+            history.move_to_end(key)
+            while len(history) > 64:
+                history.popitem(last=False)
+
     def _decode_multislot(self, request, *, realtime):
         result = self._baseline_batch_response(request)
         include_gap = result["request_id"].startswith(BATCH_SCORE_GAP_REQUEST_PREFIX)
@@ -355,17 +637,59 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
             [str(c.get("surface") or _candidate_text(c)) for c in segment.get("candidates", [])]
             for segment in segments
         ]
-        unique = list(dict.fromkeys(word for row in words for word in row if word))
+        # Order unique words by candidate rank first (prioritizing the active tail segments)
+        # so bounded inline encoding in realtime mode always covers the highest-value candidates.
+        ordered_words: list[str] = []
+        max_row_len = max((len(row) for row in words), default=0)
+        for rank in range(max_row_len):
+            for row in reversed(words):
+                if rank < len(row) and row[rank]:
+                    ordered_words.append(row[rank])
+        unique = list(dict.fromkeys(ordered_words))
+        req_id = str(request.get("request_id", ""))
+        is_live_focus = req_id.startswith("focus-")
+        use_live_hysteresis = realtime or is_live_focus
         vectors, inferred = self._multislot_vectors(request)
-        embeddings = self._multislot_candidate_embeddings(unique)
+        if realtime or is_live_focus:
+            inline_cap = self.multislot_realtime_max_inline_encode
+        else:
+            inline_cap = None
+        try:
+            embeddings = self._multislot_candidate_embeddings(unique, max_inline_encode=inline_cap)
+        except TypeError:
+            embeddings = self._multislot_candidate_embeddings(unique)
         semantic_scores = [
-            [float(vector @ embeddings[word]) - self.multislot_rank_prior * rank if word else -math.inf
-             for rank, word in enumerate(row)]
-            for vector, row in zip(vectors, words)
+            [
+                float(vector @ embeddings[word]) - self._multislot_candidate_prior(segment["candidates"], rank)
+                if word and word in embeddings else -math.inf
+                for rank, word in enumerate(row)
+            ]
+            for vector, segment, row in zip(vectors, segments, words)
         ]
+        composition = request.get("composition")
+        if composition is not None:
+            comp_before = str(composition.get("preceding_text", ""))
+            comp_readings = tuple(str(r) for r in composition.get("readings", ()))
+            seg_offsets = [int(str(s["id"])[1:]) for s in segments]
+        else:
+            comp_before = str(segments[0].get("preceding_text", ""))
+            comp_readings = tuple(str(s.get("read", "")) for s in segments)
+            seg_offsets = list(range(len(segments)))
+        prior_stable = (
+            self._lookup_live_hysteresis(comp_before, comp_readings) if use_live_hysteresis else {}
+        )
+        current_decisions: list[tuple[str, float]] = [("", 0.0)] * len(comp_readings)
+        slot_margins: dict[int, tuple[int, str, float]] = {}  # seg_index -> (seg_pos, chosen_surface, margin)
         promoted = False
         for index, (segment, alternatives, base_scores) in enumerate(zip(segments, words, semantic_scores)):
+            seg_pos = seg_offsets[index] if index < len(seg_offsets) else index
             if len(alternatives) <= 1 or not all(alternatives):
+                if seg_pos < len(current_decisions) and alternatives:
+                    current_decisions[seg_pos] = (alternatives[0], 0.0)
+                continue
+            if not any(math.isfinite(s) for s in base_scores):
+                if seg_pos < len(current_decisions):
+                    current_decisions[seg_pos] = (alternatives[0], 0.0)
                 continue
             prefix = str(segment.get("preceding_text", ""))
             suffix = str(segment.get("following_text", ""))
@@ -381,6 +705,8 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
             ):
                 winner_id = str(deterministic[0]["id"])
                 result["segments"][index].update(winner_id=winner_id, confidence=0.95)
+                if seg_pos < len(current_decisions):
+                    current_decisions[seg_pos] = (str(deterministic[0].get("text", alternatives[0])), 1.0)
                 continue
             english = self._english_winner(segment)
             if english is not None:
@@ -406,8 +732,11 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
                     following_winner = max(range(len(following_scores)), key=following_scores.__getitem__)
                     if following_scores[following_winner] - following_scores[0] >= self.multislot_realtime_margin:
                         local_suffix = following_words[following_winner] + suffix[len(following_words[0]):]
-            collocations = [multislot_collocation_bonus(local_prefix, local_suffix, word)
-                            for word in alternatives]
+            if self.enable_collocation_bonus:
+                collocations = [multislot_collocation_bonus(local_prefix, local_suffix, word)
+                                for word in alternatives]
+            else:
+                collocations = [0.0] * len(alternatives)
             scores = [score + bonus for score, bonus in zip(base_scores, collocations)]
             learned = self._lookup_user_correction(reading, prefix, alternatives)
             if learned is not None:
@@ -425,24 +754,77 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
                         scores[candidate_index] += 0.34 * evidence if evidence else -0.15
             order = sorted(range(len(scores)), key=scores.__getitem__, reverse=True)
             winner, runner = order[:2]
-            margin = scores[winner] - scores[runner]
+            margin = scores[winner] - scores[runner] if math.isfinite(scores[runner]) else 0.10
+            # Live hysteresis: protect previously high-margin segments from minor flicker
+            # while still allowing genuine rightward-context disambiguation (>= +delta).
+            hysteresis_kept_promoted = False
+            if use_live_hysteresis and seg_pos in prior_stable:
+                prev_surface, prev_margin = prior_stable[seg_pos]
+                if prev_surface in alternatives:
+                    if alternatives[winner] != prev_surface:
+                        prev_idx = alternatives.index(prev_surface)
+                        if math.isfinite(scores[prev_idx]):
+                            lead_over_prev = scores[winner] - scores[prev_idx]
+                            if lead_over_prev < self.multislot_hysteresis_delta:
+                                winner = prev_idx
+                                margin = max(prev_margin, 0.06)
+                                order = [prev_idx] + [j for j in order if j != prev_idx]
+                                self._bump_stat("hysteresis_holds")
+                                hysteresis_kept_promoted = prev_idx != 0
+                    elif winner != 0:
+                        hysteresis_kept_promoted = True
             if include_gap:
+                safe_gap = max(0, round(margin * 10_000)) if math.isfinite(margin) else 0
                 result["segments"][index].update(
-                    score_gap=round(margin * 10_000),
+                    score_gap=safe_gap,
                     candidate_order=[str(candidates[j]["id"]) for j in order],
                 )
-            required_margin = self.multislot_realtime_margin if realtime else self.multislot_explicit_margin
-            if winner == 0 or margin < required_margin:
+            has_rich_context = (
+                content_signal_length(comp_before) >= 2
+                or content_signal_length(prefix) >= 2
+                or content_signal_length(suffix) >= 3
+                or len(comp_readings) >= 2
+            )
+            if realtime:
+                required_margin = (
+                    self.multislot_realtime_context_margin
+                    if has_rich_context
+                    else self.multislot_realtime_margin
+                )
+            else:
+                required_margin = self.multislot_explicit_margin
+            effective_margin = (
+                max(0.0, required_margin - self.multislot_hysteresis_delta)
+                if hysteresis_kept_promoted
+                else required_margin
+            )
+            if winner == 0 or margin < effective_margin:
+                if seg_pos < len(current_decisions):
+                    top_margin = max(0.0, scores[0] - max((s for i, s in enumerate(scores) if i != 0), default=scores[0]))
+                    safe_top_m = top_margin if math.isfinite(top_margin) else 0.0
+                    current_decisions[seg_pos] = (alternatives[0], safe_top_m)
+                    slot_margins[index] = (seg_pos, alternatives[0], safe_top_m)
                 continue
+            if hysteresis_kept_promoted and margin < required_margin:
+                self._bump_stat("hysteresis_holds")
             confirmed_kana = alternatives[winner] == reading and collocations[winner] > 0
             if not confirmed_kana and should_protect_hiragana_mozc_top(
                 alternatives[winner], alternatives[0], reading, suffix,
             ):
+                if seg_pos < len(current_decisions):
+                    current_decisions[seg_pos] = (alternatives[0], 0.0)
+                continue
+            if should_protect_numeric_mozc_top(alternatives[winner], alternatives[0], reading):
+                self._bump_stat("numeric_blocks")
+                if seg_pos < len(current_decisions):
+                    current_decisions[seg_pos] = (alternatives[0], 0.0)
                 continue
             if self.katakana_guard and should_block_katakana_demotion(
                 alternatives[winner], alternatives[0], reading, alternatives,
             ):
                 self._bump_stat("katakana_blocks")
+                if seg_pos < len(current_decisions):
+                    current_decisions[seg_pos] = (alternatives[0], 0.0)
                 continue
             confidence = min(0.98, 0.65 + margin)
             if candidates[winner].get("typing_correction"):
@@ -455,7 +837,89 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
                 confidence = max(confidence, 0.9)
             result["segments"][index].update(winner_id=str(candidates[winner]["id"]),
                                                confidence=round(confidence, 4))
+            if seg_pos < len(current_decisions):
+                current_decisions[seg_pos] = (alternatives[winner], margin)
+                slot_margins[index] = (seg_pos, alternatives[winner], margin)
             promoted = True
+
+        # Task 3.2: Conditional 2-pass refinement (triggered only when >=2 ambiguous slots
+        # contain both a high-confidence anchor and a low-confidence ambiguous slot).
+        if (
+            self.enable_conditional_twopass
+            and len(slot_margins) >= 2
+            and (not use_live_hysteresis or len(comp_readings) >= 3)
+            and hasattr(self, "encode_slots")
+            and getattr(self, "_slot_tokenizer", None) is not None
+        ):
+            high_anchors = {
+                seg_pos: surf
+                for _, (seg_pos, surf, m) in slot_margins.items()
+                if m >= self.twopass_high_margin and surf
+            }
+            low_targets = [
+                seg_idx
+                for seg_idx, (s_pos, _, m) in slot_margins.items()
+                if m < self.twopass_low_margin and (not use_live_hysteresis or s_pos not in prior_stable)
+            ]
+            if high_anchors and low_targets:
+                comp_after = (
+                    str(composition.get("following_text", ""))
+                    if composition is not None
+                    else str(segments[-1].get("following_text", ""))
+                )
+                limit = self.context_chars if self.context_enabled else 0
+                b_ctx = comp_before[-limit:] if limit else ""
+                a_ctx = comp_after[:limit]
+                refined_inputs = [
+                    high_anchors.get(pos, r) for pos, r in enumerate(comp_readings)
+                ]
+                if tuple(refined_inputs) != comp_readings:
+                    self._bump_stat("twopass_triggered")
+                    try:
+                        refined_all = self.encode_slots(b_ctx, refined_inputs, a_ctx)
+                        for seg_idx in low_targets:
+                            seg_pos = seg_offsets[seg_idx] if seg_idx < len(seg_offsets) else seg_idx
+                            if seg_pos >= len(refined_all):
+                                continue
+                            vec2 = refined_all[seg_pos]
+                            segment = segments[seg_idx]
+                            alternatives = words[seg_idx]
+                            candidates = segment["candidates"]
+                            reading = str(segment["read"])
+                            suffix = str(segment.get("following_text", ""))
+                            scores2 = [
+                                float(vec2 @ embeddings[w]) - self._multislot_candidate_prior(candidates, r_idx)
+                                if w and w in embeddings else -math.inf
+                                for r_idx, w in enumerate(alternatives)
+                            ]
+                            order2 = sorted(range(len(scores2)), key=scores2.__getitem__, reverse=True)
+                            w2, r2 = order2[:2]
+                            m2 = scores2[w2] - scores2[r2] if math.isfinite(scores2[r2]) else 0.10
+                            req_m = self.multislot_realtime_context_margin if realtime else self.multislot_explicit_margin
+                            if w2 == 0 or m2 < req_m:
+                                continue
+                            if should_protect_hiragana_mozc_top(alternatives[w2], alternatives[0], reading, suffix):
+                                continue
+                            if should_protect_numeric_mozc_top(alternatives[w2], alternatives[0], reading):
+                                continue
+                            if self.katakana_guard and should_block_katakana_demotion(
+                                alternatives[w2], alternatives[0], reading, alternatives
+                            ):
+                                continue
+                            new_wid = str(candidates[w2]["id"])
+                            if new_wid != result["segments"][seg_idx]["winner_id"]:
+                                result["segments"][seg_idx].update(
+                                    winner_id=new_wid,
+                                    confidence=round(min(0.98, 0.65 + m2), 4),
+                                )
+                                if seg_pos < len(current_decisions):
+                                    current_decisions[seg_pos] = (alternatives[w2], m2)
+                                self._bump_stat("twopass_changed")
+                                promoted = True
+                    except Exception:
+                        LOG.debug("conditional 2-pass refine skipped", exc_info=True)
+        if use_live_hysteresis:
+            self._record_live_hysteresis(comp_before, comp_readings, current_decisions)
         self._bump_stat("multislot_evaluated")
         self._bump_stat("multislot_context_inferred", int(inferred))
         self._bump_stat("multislot_promoted", int(promoted))

@@ -13,7 +13,7 @@ from typing import Any, Dict, List
 
 MAX_CANDIDATES = 512
 MAX_SEGMENTS = 24
-MAX_CANDIDATES_PER_SEGMENT = 10
+MAX_CANDIDATES_PER_SEGMENT = 20
 MAX_BATCH_CANDIDATES = MAX_SEGMENTS * MAX_CANDIDATES_PER_SEGMENT
 MAX_TEXT_BYTES = 32_768
 MAX_LINE_BYTES = 2_097_152
@@ -109,7 +109,7 @@ def _validate_candidates(
     normalized: List[Dict[str, Any]] = []
     for item in candidates:
         required = {"id", "text", "rank"}
-        allowed = required | ({"surface", "typing_correction"} if allow_surface else set())
+        allowed = required | ({"surface", "typing_correction", "cost", "wcost"} if allow_surface else {"cost", "wcost"})
         if not isinstance(item, dict) or not required <= item.keys() <= allowed:
             raise ProtocolError("candidate fields are missing or unexpected")
         cid = _string(item["id"], "candidate.id", max_bytes=128)
@@ -128,6 +128,12 @@ def _validate_candidates(
             if not isinstance(item["typing_correction"], bool):
                 raise ProtocolError("candidate.typing_correction must be boolean")
             candidate["typing_correction"] = item["typing_correction"]
+        for cost_field in ("cost", "wcost"):
+            if cost_field in item:
+                value = item[cost_field]
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise ProtocolError(f"candidate.{cost_field} must be an integer")
+                candidate[cost_field] = value
         normalized.append(candidate)
     return normalized
 

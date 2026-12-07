@@ -108,7 +108,17 @@ def validate(msi_path: Path, admin_root: Path) -> None:
         "tokenizer.json",
     )
     if os.environ.get("YAMATANA_BUNDLE_MULTISLOT"):
-        required += ("dual-encoder-v2-70m-fp16.onnx", "proj_heads.npz", "candidate_vectors.sqlite3")
+        required += ("proj_heads.npz", "candidate_vectors.sqlite3")
+        multislot_models = (
+            "dual-encoder-v2-130m-int8.onnx",
+            "dual-encoder-v2-130m-fp16.onnx",
+            "dual-encoder-v2-70m-int8.onnx",
+            "dual-encoder-v2-70m-fp16.onnx",
+        )
+        if not any(m in names for m in multislot_models):
+            raise AssertionError(
+                f"Admin image missing any Multi-Slot ONNX model ({', '.join(multislot_models)})"
+            )
     else:
         required += ("dual-encoder-70m-fp16.onnx",)
     missing = [name for name in required if name not in names]

@@ -1,4 +1,4 @@
-"""Wire the input strip through the Mozc composer, TSF and renderer."""
+"""Wire the input strip and segment-boundary Mozc predictive conversion."""
 
 import argparse
 from pathlib import Path
@@ -9,6 +9,10 @@ from patch_mozc_input_features import edit
 STRIP_PROTOCOL = """
   // Offsets count Unicode characters in reading + pending_romaji.
   message InputStrip {
+    message Segment {
+      optional string reading = 1;
+      optional uint32 surface_chars = 2;
+    }
     optional string reading = 1;
     optional string pending_romaji = 2;
     optional uint32 converted_length = 3;
@@ -18,6 +22,7 @@ STRIP_PROTOCOL = """
     optional uint32 last_input_index = 7;
     // Display only: never part of the host application's preedit.
     optional string prediction_suffix = 8;
+    repeated Segment segments = 9;
   }
   optional InputStrip input_strip = 5;
 """
@@ -38,135 +43,284 @@ std::string Composer::GetPendingRomaji() const {
 
 FILL_STRIP = r"""
 
-bool IsFumioriExtension(const converter::Candidate& candidate,
-                        absl::string_view key, absl::string_view value) {
+bool IsFumioriPredictionCandidate(const converter::Candidate& candidate,
+                                  absl::string_view key,
+                                  absl::string_view current_value) {
   constexpr uint32_t kExcluded = converter::Attribute::COMMAND_CANDIDATE |
       converter::Attribute::PARTIALLY_KEY_CONSUMED |
       converter::Attribute::TYPING_CORRECTION |
       converter::Attribute::SPELLING_CORRECTION |
-      converter::Attribute::ENGLISH |
       converter::Attribute::NUMBER;
   return !(candidate.attributes & kExcluded) &&
+         !candidate.value.empty() &&
          candidate.key.size() > key.size() &&
-         candidate.value.size() > value.size() &&
          absl::string_view(candidate.key).starts_with(key) &&
+         candidate.value != current_value;
+}
+
+bool IsFumioriInlineExtension(const converter::Candidate& candidate,
+                              absl::string_view key,
+                              absl::string_view value) {
+  return IsFumioriPredictionCandidate(candidate, key, value) &&
+         !(candidate.attributes & converter::Attribute::ENGLISH) &&
+         candidate.value.size() > value.size() &&
          absl::string_view(candidate.value).starts_with(value);
 }
 
-// Probe at most two short suffixes using Mozc's own dictionary/history
-// predictor. Never commit the probe or replace the existing live candidate.
-int FindFumioriCompletion(const composer::Composer& composer,
-                          const ConversionRequest& request,
-                          const ConverterInterface& converter,
-                          Segments* segments) {
-  if (!IsLiveConversionSettingEnabled() || !request.config().use_dictionary_suggest() ||
-      request.request().mixed_conversion() ||
-      composer.GetInputMode() != transliteration::HIRAGANA ||
-      composer.GetInputFieldType() != commands::Context::NORMAL ||
-      composer.GetCursor() != composer.GetLength() ||
-      !composer.GetPendingRomaji().empty() ||
-      !request.context().following_text().empty() ||
-      segments->conversion_segments_size() != 1) return -1;
-  const int live_index = FindLiveConversionCandidateIndex(*segments, composer);
-  if (live_index < 0) return -1;
-  auto* segment = segments->mutable_conversion_segment(0);
-  const converter::Candidate live = segment->candidate(live_index);
-  if (live.key != composer.GetQueryForConversion() ||
-      live.key != composer.GetQueryForPrediction() ||
-      (live.attributes & (converter::Attribute::ENGLISH |
-                          converter::Attribute::TYPING_CORRECTION))) return -1;
-  // Prefer a native whole-composition prediction whenever it extends the
-  // visible surface, not simply a different conversion of the typed reading.
-  for (int i = 0; i < segment->candidates_size(); ++i) {
-    if (IsFumioriExtension(segment->candidate(i), live.key, live.value)) return i;
-  }
-  if (Util::CharsLen(live.key) < 5) return -1;
-
+std::vector<std::pair<std::string, std::string>> ExtractFumioriTailCandidates(
+    const converter::Candidate& live, bool allow_single_char) {
   std::vector<std::pair<std::string, std::string>> tails;
+  const size_t min_chars = allow_single_char ? 1 : 2;
   auto add_tail = [&](absl::string_view key, absl::string_view value) {
     const size_t length = Util::CharsLen(key);
-    if (length < 3 || length > 14 || key.size() >= live.key.size() ||
+    if (length < min_chars || length > 16 ||
+        key.size() >= live.key.size() ||
         value.empty() || value.size() >= live.value.size() ||
         !absl::string_view(live.key).ends_with(key) ||
         !absl::string_view(live.value).ends_with(value) ||
-        Util::GetScriptType(key) != Util::HIRAGANA) return;
-    for (const auto& item : tails) if (item.first == key) return;
+        Util::GetScriptType(key) != Util::HIRAGANA) {
+      return;
+    }
+    for (const auto& item : tails) {
+      if (item.first == key) return;
+    }
     tails.emplace_back(std::string(key), std::string(value));
   };
+
   const auto inner = live.inner_segments();
-  for (int count : {1, 2}) {
-    if (inner.size() > static_cast<size_t>(count)) {
-      const auto [key, value] = inner.GetSuffixKeyAndValue(count);
-      add_tail(key, value);
+  if (inner.size() >= 2) {
+    const auto [tail1_key, tail1_val] = inner.GetSuffixKeyAndValue(1);
+    if (Util::CharsLen(tail1_key) == 1 && inner.size() >= 3) {
+      const auto [tail2_key, tail2_val] = inner.GetSuffixKeyAndValue(2);
+      add_tail(tail2_key, tail2_val);
+      add_tail(tail1_key, tail1_val);
+    } else {
+      add_tail(tail1_key, tail1_val);
+      if (inner.size() >= 3) {
+        const auto [tail2_key, tail2_val] = inner.GetSuffixKeyAndValue(2);
+        add_tail(tail2_key, tail2_val);
+      }
     }
   }
-  // Some candidates do not carry inner-segment boundaries. A literal
-  // kana tail still gives us a safe surface-aligned boundary.
-  const size_t key_length = Util::CharsLen(live.key);
-  const size_t value_length = Util::CharsLen(live.value);
-  for (size_t n = std::min<size_t>(14, std::min(key_length, value_length)); n >= 3; --n) {
-    const auto key = Util::Utf8SubString(live.key, key_length - n, n);
-    const auto value = Util::Utf8SubString(live.value, value_length - n, n);
-    if (key == value) {
-      if (n > 4) {
-        add_tail(Util::Utf8SubString(key, n - 4, 4),
-                 Util::Utf8SubString(value, n - 4, 4));
+
+  // Fallback when inner segment boundaries are absent: use trailing literal
+  // kana aligned at the end of both key and value.
+  if (tails.empty() && Util::CharsLen(live.key) >= 4) {
+    const size_t key_length = Util::CharsLen(live.key);
+    const size_t value_length = Util::CharsLen(live.value);
+    const size_t max_n = std::min<size_t>(
+        14, std::min(key_length, value_length) - 1);
+    for (size_t n = max_n; n >= std::max<size_t>(min_chars, 2); --n) {
+      const auto key = Util::Utf8SubString(live.key, key_length - n, n);
+      const auto value = Util::Utf8SubString(live.value, value_length - n, n);
+      if (key == value) {
+        if (n > 4) {
+          add_tail(Util::Utf8SubString(key, n - 4, 4),
+                   Util::Utf8SubString(value, n - 4, 4));
+        }
+        add_tail(key, value);
+        break;
       }
-      add_tail(key, value);
-      break;
+    }
+  }
+  return tails;
+}
+
+bool ProbeFumioriTailPredictions(
+    const composer::Composer& composer,
+    const ConversionRequest& request,
+    const config::Config& config,
+    const ConverterInterface& converter,
+    const converter::Candidate& live,
+    ConversionRequest::RequestType mode,
+    size_t max_results,
+    const std::string& fixed_tail_key,
+    const std::string& fixed_prefix_key,
+    const std::string& fixed_prefix_value,
+    Segments* segments,
+    FumioriLivePredictionState* out_state) {
+  if (segments == nullptr || segments->conversion_segments_size() != 1 ||
+      out_state == nullptr) {
+    return false;
+  }
+  auto* segment = segments->mutable_conversion_segment(0);
+  const bool allow_single_char =
+      (mode == ConversionRequest::PREDICTION) || !composer.GetPendingRomaji().empty();
+  std::vector<std::pair<std::string, std::string>> tails;
+  if (!fixed_tail_key.empty()) {
+    const size_t tail_val_start = fixed_prefix_value.size();
+    if (tail_val_start < live.value.size()) {
+      tails.emplace_back(fixed_tail_key, live.value.substr(tail_val_start));
+    } else {
+      tails.emplace_back(fixed_tail_key, "");
+    }
+  } else {
+    tails = ExtractFumioriTailCandidates(live, allow_single_char);
+  }
+  if (tails.empty()) return false;
+
+  std::vector<std::string> seen_values;
+  seen_values.reserve(out_state->prediction_ids.size() + max_results);
+  for (int id : out_state->prediction_ids) {
+    if (id >= 0 && static_cast<size_t>(id) < segment->candidates_size()) {
+      seen_values.push_back(segment->candidate(static_cast<size_t>(id)).value);
     }
   }
 
   int probes = 0;
   for (const auto& [tail_key, tail_value] : tails) {
-    const std::string prefix_key = live.key.substr(0, live.key.size() - tail_key.size());
-    const std::string prefix_value = live.value.substr(0, live.value.size() - tail_value.size());
-    composer::Composer tail = composer;
-    tail.DeleteRange(0, Util::CharsLen(prefix_key));
-    tail.MoveCursorToEnd();
-    if (tail.GetQueryForPrediction() != tail_key) continue;
+    const std::string prefix_key =
+        !fixed_tail_key.empty()
+            ? fixed_prefix_key
+            : live.key.substr(0, live.key.size() - tail_key.size());
+    const std::string prefix_value =
+        !fixed_tail_key.empty()
+            ? fixed_prefix_value
+            : live.value.substr(0, live.value.size() - tail_value.size());
+    if (prefix_value.empty()) continue;
+
+    composer::Composer tail_composer = composer;
+    tail_composer.DeleteRange(0, Util::CharsLen(prefix_key));
+    tail_composer.MoveCursorToEnd();
+    const std::string tail_pred = tail_composer.GetQueryForPrediction();
+    const std::string tail_conv = tail_composer.GetQueryForConversion();
+    if (tail_pred != tail_key && tail_conv != tail_key) continue;
     if (++probes > 2) break;
 
+    config::Config probe_config = config;
+    probe_config.set_use_realtime_conversion(false);
+    if (mode == ConversionRequest::SUGGESTION &&
+        probe_config.suggestions_size() < static_cast<int>(max_results)) {
+      probe_config.set_suggestions_size(static_cast<int>(max_results));
+    }
+
     auto options = request.options();
+    options.request_type = mode;
     options.use_actual_converter_for_realtime_conversion = false;
     options.skip_slow_rewriters = true;
     options.fumiori_live_rank = nullptr;
-    options.max_dictionary_prediction_candidates_size = 12;
+    options.max_dictionary_prediction_candidates_size = max_results;
+
     commands::Context context = request.context();
     context.set_preceding_text(context.preceding_text() + prefix_value);
     const auto probe_request = ConversionRequestBuilder()
         .SetConversionRequestView(request)
-        .SetComposer(tail)
+        .SetComposer(tail_composer)
         .SetContext(context)
-        .SetOptions(options)
-        .SetRequestType(ConversionRequest::SUGGESTION)
+        .SetConfigView(probe_config)
+        .SetOptions(std::move(options))
+        .SetRequestType(mode)
         .SetKey(tail_key)
         .Build();
+
     Segments probe = *segments;
     probe.clear_conversion_segments();
     if (!converter.StartPrediction(probe_request, &probe) ||
-        probe.conversion_segments_size() != 1) continue;
+        probe.conversion_segments_size() != 1) {
+      continue;
+    }
+
     const auto& predicted = probe.conversion_segment(0);
-    for (int i = 0; i < predicted.candidates_size(); ++i) {
+    size_t added = 0;
+    for (size_t i = 0; i < predicted.candidates_size() && added < max_results; ++i) {
       const auto& completion = predicted.candidate(i);
-      if (!IsFumioriExtension(completion, tail_key, tail_value)) continue;
+      if (!IsFumioriPredictionCandidate(completion, tail_key, tail_value)) continue;
+      std::string combined_value = prefix_value + completion.value;
+      if (combined_value == live.value) continue;
+      if (std::find(seen_values.begin(), seen_values.end(), combined_value) !=
+          seen_values.end()) {
+        continue;
+      }
+      seen_values.push_back(combined_value);
+
       // A synthetic whole-sentence candidate must not train the history
       // model as if the user had entered that entire dictionary reading.
       converter::Candidate combined;
       combined.key = prefix_key + completion.key;
-      combined.value = prefix_value + completion.value;
+      combined.value = std::move(combined_value);
       combined.content_key = combined.key;
       combined.content_value = combined.value;
       combined.lid = live.lid;
       combined.rid = completion.rid;
       combined.cost = completion.cost;
-      combined.attributes = converter::Attribute::NO_LEARNING;
-      const int index = segment->candidates_size();
+      combined.attributes = converter::Attribute::NO_LEARNING |
+                            converter::Attribute::NO_VARIANTS_EXPANSION;
+      const int index = static_cast<int>(segment->candidates_size());
       *segment->add_candidate() = std::move(combined);
-      return index;
+      out_state->prediction_ids.push_back(index);
+      ++added;
+    }
+    if (added > 0) {
+      out_state->prefix_key = prefix_key;
+      out_state->prefix_value = prefix_value;
+      out_state->prefix_chars = Util::CharsLen(prefix_value);
+      out_state->tail_key = tail_key;
+      return true;
     }
   }
-  return -1;
+  return false;
+}
+
+// Populate genuine Mozc predictive conversion candidates for live conversion:
+// either native whole-composition predictions or tail predictions queried from
+// the settled segment boundary of the live candidate.
+FumioriLivePredictionState PopulateFumioriLivePredictions(
+    const composer::Composer& composer,
+    const ConversionRequest& request,
+    const config::Config& config,
+    const ConverterInterface& converter,
+    Segments* segments) {
+  FumioriLivePredictionState state;
+  if (!IsLiveConversionSettingEnabled() ||
+      request.request().mixed_conversion() ||
+      composer.GetInputMode() != transliteration::HIRAGANA ||
+      composer.GetInputFieldType() != commands::Context::NORMAL ||
+      composer.GetCursor() != composer.GetLength() ||
+      segments == nullptr || segments->conversion_segments_size() != 1) {
+    return state;
+  }
+  const int live_index = FindLiveConversionCandidateIndex(*segments, composer);
+  if (live_index < 0) return state;
+
+  auto* segment = segments->mutable_conversion_segment(0);
+  const converter::Candidate live = segment->candidate(static_cast<size_t>(live_index));
+  if (live.attributes & (converter::Attribute::ENGLISH |
+                         converter::Attribute::TYPING_CORRECTION)) {
+    return state;
+  }
+  state.live_candidate_id = live_index;
+
+  if (!config.use_dictionary_suggest() && !config.use_history_suggest()) {
+    return state;
+  }
+
+  constexpr size_t kMaxLiveSuggestions = 5;
+  std::vector<std::string> seen_values;
+  for (size_t i = 0; i < segment->candidates_size() &&
+                     state.prediction_ids.size() < kMaxLiveSuggestions; ++i) {
+    if (static_cast<int>(i) == live_index) continue;
+    const auto& cand = segment->candidate(i);
+    const bool is_spelling =
+        (cand.attributes & converter::Attribute::SPELLING_CORRECTION) &&
+        !cand.value.empty() && cand.value != live.value;
+    if (!is_spelling && !IsFumioriPredictionCandidate(cand, live.key, live.value)) {
+      continue;
+    }
+    if (std::find(seen_values.begin(), seen_values.end(), cand.value) !=
+        seen_values.end()) {
+      continue;
+    }
+    seen_values.push_back(cand.value);
+    state.prediction_ids.push_back(static_cast<int>(i));
+  }
+
+  if (state.prediction_ids.empty()) {
+    ProbeFumioriTailPredictions(
+        composer, request, config, converter, live,
+        ConversionRequest::SUGGESTION, kMaxLiveSuggestions,
+        "", "", "", segments, &state);
+  }
+  return state;
 }
 
 void FillInputStrip(const composer::Composer& composer,
@@ -183,11 +337,29 @@ void FillInputStrip(const composer::Composer& composer,
   const size_t reading_length = length - pending.size();
   const size_t cursor = std::min(composer.GetCursor(), length);
   auto* strip = preedit->mutable_input_strip();
-  strip->set_reading(std::string(Util::Utf8SubString(raw_reading, 0, reading_length)));
+  const std::string reading_text(Util::Utf8SubString(raw_reading, 0, reading_length));
+  strip->set_reading(reading_text);
   strip->set_pending_romaji(pending);
   strip->set_cursor(cursor);
   if (displayed != nullptr && displayed->value != displayed->key) {
     strip->set_converted_length(std::min(reading_length, Util::CharsLen(displayed->key)));
+  }
+  if (displayed != nullptr) {
+    const auto inner = displayed->inner_segments();
+    if (inner.size() > 1) {
+      std::string joined_keys;
+      for (const auto& seg : inner) {
+        joined_keys.append(seg.GetKey());
+      }
+      if (joined_keys == reading_text) {
+        for (const auto& seg : inner) {
+          auto* info = strip->add_segments();
+          info->set_reading(std::string(seg.GetKey()));
+          info->set_surface_chars(
+              static_cast<uint32_t>(Util::CharsLen(seg.GetValue())));
+        }
+      }
+    }
   }
   if (cursor > 0) {
     if (cursor > reading_length) {
@@ -316,10 +488,8 @@ void UpdateInputStrip(TipTextService* text_service, ITfContext* context,
     cached = {};
   }
 
-  // Anchor the reading to the beginning of the live composition rather
-  // than chasing the caret on each keystroke.
-  // Keep the true caret separately; the reading and prediction have
-  // intentionally different anchors.
+  // Keep the true caret separately for inline ghost prediction, while
+  // anchoring the reading strip over the full live composition span.
   if (view && !command->output().preedit().input_strip().prediction_suffix().empty()) {
     RECT prediction{};
     if (ReadInputStripCaret(context, cookie, view.get(), &prediction)) {
@@ -470,9 +640,15 @@ int ShowInputStripPreview() {
   sample.set_last_input_index(9);
   sample.set_recent_keys("ryok");
   sample.set_backspace_target("k");
+  auto* s0 = sample.add_segments();
+  s0->set_reading("にほんごの");
+  s0->set_surface_chars(4);
+  auto* s1 = sample.add_segments();
+  s1->set_reading("にゅうりょ");
+  s1->set_surface_chars(2);
 
   InputStripWindow strip;
-  const RECT anchor{cursor.x, cursor.y, cursor.x, cursor.y + 18};
+  const RECT anchor{cursor.x, cursor.y, cursor.x + 160, cursor.y + 22};
   const RECT displayed = strip.Update(sample, anchor, monitor.rcWork,
                                      GetDpiForPoint(cursor.x, cursor.y));
   if (::IsRectEmpty(&displayed)) return 1;
@@ -590,37 +766,258 @@ def patch_checkout(checkout):
         ("void Composer::MoveCursorLeft() {", COMPOSER_PENDING + "void Composer::MoveCursorLeft() {"),
     ])
     edit(checkout, "engine/engine_converter.h", [
-        ("  size_t segment_index_;", "  int fumiori_completion_id_ = -1;\n  size_t segment_index_;"),
+        ("  size_t segment_index_;",
+         "  int fumiori_live_candidate_id_ = -1;\n"
+         "  std::vector<int> fumiori_prediction_ids_;\n"
+         "  std::string fumiori_prediction_prefix_key_;\n"
+         "  std::string fumiori_prediction_prefix_value_;\n"
+         "  size_t fumiori_prediction_prefix_chars_ = 0;\n"
+         "  std::string fumiori_prediction_tail_key_;\n"
+         "  bool fumiori_tail_prediction_expanded_ = false;\n"
+         "  size_t segment_index_;"),
     ])
     edit(checkout, "engine/engine_converter.cc", [
         ("using ::mozc::commands::Request;",
          "bool IsLiveConversionSettingEnabled();\n"
-         "int FindFumioriCompletion(const composer::Composer&, const ConversionRequest&,\n"
-         "                          const ConverterInterface&, Segments*);\n\n"
+         "struct FumioriLivePredictionState {\n"
+         "  int live_candidate_id = -1;\n"
+         "  std::vector<int> prediction_ids;\n"
+         "  std::string prefix_key;\n"
+         "  std::string prefix_value;\n"
+         "  size_t prefix_chars = 0;\n"
+         "  std::string tail_key;\n"
+         "};\n"
+         "FumioriLivePredictionState PopulateFumioriLivePredictions(\n"
+         "    const composer::Composer&, const ConversionRequest&,\n"
+         "    const config::Config&, const ConverterInterface&, Segments*);\n"
+         "bool ProbeFumioriTailPredictions(\n"
+         "    const composer::Composer&, const ConversionRequest&,\n"
+         "    const config::Config&, const ConverterInterface&,\n"
+         "    const converter::Candidate&, ConversionRequest::RequestType,\n"
+         "    size_t, const std::string&, const std::string&, const std::string&,\n"
+         "    Segments*, FumioriLivePredictionState*);\n\n"
          "using ::mozc::commands::Request;"),
+        ("  segment_index_ = 0;\n  state_ = CONVERSION;\n  // If TalkBack",
+         "  fumiori_live_candidate_id_ = -1;\n"
+         "  fumiori_prediction_ids_.clear();\n"
+         "  fumiori_prediction_prefix_key_.clear();\n"
+         "  fumiori_prediction_prefix_value_.clear();\n"
+         "  fumiori_prediction_prefix_chars_ = 0;\n"
+         "  fumiori_prediction_tail_key_.clear();\n"
+         "  fumiori_tail_prediction_expanded_ = false;\n"
+         "  segment_index_ = 0;\n  state_ = CONVERSION;\n  // If TalkBack"),
         ("  // Copy current suggestions so that we can merge\n",
-         "  fumiori_completion_id_ = FindFumioriCompletion(composer, conversion_request,\n"
-         "                                                *converter_, &segments_);\n"
+         "  {\n"
+         "    auto live_pred = PopulateFumioriLivePredictions(\n"
+         "        composer, conversion_request, *config_, *converter_, &segments_);\n"
+         "    fumiori_live_candidate_id_ = live_pred.live_candidate_id;\n"
+         "    fumiori_prediction_ids_ = std::move(live_pred.prediction_ids);\n"
+         "    fumiori_prediction_prefix_key_ = std::move(live_pred.prefix_key);\n"
+         "    fumiori_prediction_prefix_value_ = std::move(live_pred.prefix_value);\n"
+         "    fumiori_prediction_prefix_chars_ = live_pred.prefix_chars;\n"
+         "    fumiori_prediction_tail_key_ = std::move(live_pred.tail_key);\n"
+         "    fumiori_tail_prediction_expanded_ = false;\n"
+         "  }\n"
          "  // Copy current suggestions so that we can merge\n"),
         ("  state_ = SUGGESTION;\n  UpdateCandidateList();\n  candidate_list_visible_ = true;",
          "  state_ = SUGGESTION;\n  UpdateCandidateList();\n"
-         "  candidate_list_visible_ = fumiori_completion_id_ < 0;"),
+         "  candidate_list_visible_ = (fumiori_live_candidate_id_ < 0) || !fumiori_prediction_ids_.empty();"),
         ("bool EngineConverter::PredictWithPreferences(\n    const composer::Composer& composer,\n    const ConversionPreferences& preferences) {",
          "bool EngineConverter::PredictWithPreferences(\n    const composer::Composer& composer,\n    const ConversionPreferences& preferences) {\n"
-         "  if (IsLiveConversionSettingEnabled() && CheckState(SUGGESTION) && fumiori_completion_id_ >= 0 &&\n"
-         "      composer.GetCursor() == composer.GetLength() &&\n"
-         "      composer.GetPendingRomaji().empty() &&\n"
-         "      candidate_list_.MoveToId(fumiori_completion_id_)) {\n"
+         "  if (IsLiveConversionSettingEnabled() && CheckState(SUGGESTION) &&\n"
+         "      !fumiori_prediction_ids_.empty() &&\n"
+         "      segments_.conversion_segments_size() == 1) {\n"
          "    ResetResult();\n"
-         "    fumiori_completion_id_ = -1;\n"
+         "    const size_t before_compact = segments_.conversion_segment(0).candidates_size();\n"
+         "    if (AddFumioriCompactSuggestion(composer, &segments_)) {\n"
+         "      for (size_t ci = before_compact;\n"
+         "           ci < segments_.conversion_segment(0).candidates_size(); ++ci) {\n"
+         "        fumiori_prediction_ids_.push_back(static_cast<int>(ci));\n"
+         "      }\n"
+         "    }\n"
+         "    segment_index_ = 0;\n"
          "    state_ = PREDICTION;\n"
          "    request_type_ = ConversionRequest::PREDICTION;\n"
+         "    UpdateCandidateList();\n"
+         "    candidate_list_visible_ = true;\n"
+         "    InitializeSelectedCandidateIndices();\n"
          "    UpdateSelectedCandidateIndex();\n"
-         "    candidate_list_visible_ = false;\n"
          "    return true;\n"
-         "  }"),
+         "  }\n"
+         "  if (IsLiveConversionSettingEnabled() && CheckState(SUGGESTION) &&\n"
+         "      fumiori_live_candidate_id_ >= 0 && fumiori_prediction_ids_.empty() &&\n"
+         "      segments_.conversion_segments_size() == 1 &&\n"
+         "      static_cast<size_t>(fumiori_live_candidate_id_) <\n"
+         "          segments_.conversion_segment(0).candidates_size()) {\n"
+         "    ConversionRequest::Options tail_opts;\n"
+         "    tail_opts.enable_user_history_for_conversion = preferences.use_history;\n"
+         "    SetRequestType(ConversionRequest::PREDICTION, tail_opts);\n"
+         "    const ConversionRequest tail_req = ConversionRequestBuilder()\n"
+         "        .SetComposer(composer)\n"
+         "        .SetRequestView(*request_)\n"
+         "        .SetContextView(composition_context_)\n"
+         "        .SetConfigView(*config_)\n"
+         "        .SetOptions(std::move(tail_opts))\n"
+         "        .Build();\n"
+         "    const converter::Candidate live = segments_.conversion_segment(0)\n"
+         "        .candidate(static_cast<size_t>(fumiori_live_candidate_id_));\n"
+         "    FumioriLivePredictionState tail_state;\n"
+         "    tail_state.live_candidate_id = fumiori_live_candidate_id_;\n"
+         "    if (ProbeFumioriTailPredictions(\n"
+         "            composer, tail_req, *config_, *converter_, live,\n"
+         "            ConversionRequest::PREDICTION, 20, \"\", \"\", \"\",\n"
+         "            &segments_, &tail_state) &&\n"
+         "        !tail_state.prediction_ids.empty()) {\n"
+         "      ResetResult();\n"
+         "      fumiori_prediction_ids_ = std::move(tail_state.prediction_ids);\n"
+         "      const size_t before_compact = segments_.conversion_segment(0).candidates_size();\n"
+         "      if (AddFumioriCompactSuggestion(composer, &segments_)) {\n"
+         "        for (size_t ci = before_compact;\n"
+         "             ci < segments_.conversion_segment(0).candidates_size(); ++ci) {\n"
+         "          fumiori_prediction_ids_.push_back(static_cast<int>(ci));\n"
+         "        }\n"
+         "      }\n"
+         "      fumiori_prediction_prefix_key_ = std::move(tail_state.prefix_key);\n"
+         "      fumiori_prediction_prefix_value_ = std::move(tail_state.prefix_value);\n"
+         "      fumiori_prediction_prefix_chars_ = tail_state.prefix_chars;\n"
+         "      fumiori_prediction_tail_key_ = std::move(tail_state.tail_key);\n"
+         "      fumiori_tail_prediction_expanded_ = true;\n"
+         "      segment_index_ = 0;\n"
+         "      state_ = PREDICTION;\n"
+         "      request_type_ = ConversionRequest::PREDICTION;\n"
+         "      UpdateCandidateList();\n"
+         "      candidate_list_visible_ = true;\n"
+         "      InitializeSelectedCandidateIndices();\n"
+         "      UpdateSelectedCandidateIndex();\n"
+         "      return true;\n"
+         "    }\n"
+         "  }\n"
+         "  if (IsLiveConversionSettingEnabled() && CheckState(PREDICTION) &&\n"
+         "      !fumiori_prediction_tail_key_.empty() &&\n"
+         "      !fumiori_tail_prediction_expanded_ &&\n"
+         "      fumiori_live_candidate_id_ >= 0 &&\n"
+         "      segments_.conversion_segments_size() == 1 &&\n"
+         "      static_cast<size_t>(fumiori_live_candidate_id_) <\n"
+         "          segments_.conversion_segment(0).candidates_size()) {\n"
+         "    ConversionRequest::Options tail_opts;\n"
+         "    tail_opts.enable_user_history_for_conversion = preferences.use_history;\n"
+         "    SetRequestType(ConversionRequest::PREDICTION, tail_opts);\n"
+         "    const ConversionRequest tail_req = ConversionRequestBuilder()\n"
+         "        .SetComposer(composer)\n"
+         "        .SetRequestView(*request_)\n"
+         "        .SetContextView(composition_context_)\n"
+         "        .SetConfigView(*config_)\n"
+         "        .SetOptions(std::move(tail_opts))\n"
+         "        .Build();\n"
+         "    const converter::Candidate live = segments_.conversion_segment(0)\n"
+         "        .candidate(static_cast<size_t>(fumiori_live_candidate_id_));\n"
+         "    FumioriLivePredictionState expand_state;\n"
+         "    expand_state.live_candidate_id = fumiori_live_candidate_id_;\n"
+         "    expand_state.prediction_ids = fumiori_prediction_ids_;\n"
+         "    expand_state.prefix_key = fumiori_prediction_prefix_key_;\n"
+         "    expand_state.prefix_value = fumiori_prediction_prefix_value_;\n"
+         "    expand_state.prefix_chars = fumiori_prediction_prefix_chars_;\n"
+         "    expand_state.tail_key = fumiori_prediction_tail_key_;\n"
+         "    ProbeFumioriTailPredictions(\n"
+         "        composer, tail_req, *config_, *converter_, live,\n"
+         "        ConversionRequest::PREDICTION, 20,\n"
+         "        fumiori_prediction_tail_key_, fumiori_prediction_prefix_key_,\n"
+         "        fumiori_prediction_prefix_value_, &segments_, &expand_state);\n"
+         "    fumiori_prediction_ids_ = std::move(expand_state.prediction_ids);\n"
+         "    fumiori_tail_prediction_expanded_ = true;\n"
+         "    ResetResult();\n"
+         "    segment_index_ = 0;\n"
+         "    state_ = PREDICTION;\n"
+         "    request_type_ = ConversionRequest::PREDICTION;\n"
+         "    UpdateCandidateList();\n"
+         "    candidate_list_visible_ = true;\n"
+         "    InitializeSelectedCandidateIndices();\n"
+         "    return true;\n"
+         "  }\n"
+         "  fumiori_live_candidate_id_ = -1;\n"
+         "  fumiori_prediction_ids_.clear();\n"
+         "  fumiori_prediction_prefix_key_.clear();\n"
+         "  fumiori_prediction_prefix_value_.clear();\n"
+         "  fumiori_prediction_prefix_chars_ = 0;\n"
+         "  fumiori_prediction_tail_key_.clear();\n"
+         "  fumiori_tail_prediction_expanded_ = false;"),
+        ("      size_t consumed_key_size = 0;\n"
+         "      if (CommitSuggestionById(live_idx, composer, context, &consumed_key_size)) {",
+         "      size_t consumed_key_size = 0;\n"
+         "      if (!candidate_list_.MoveToId(live_idx)) {\n"
+         "        const auto& live_cand =\n"
+         "            segments_.conversion_segment(0).candidate(static_cast<size_t>(live_idx));\n"
+         "        candidate_list_.AddCandidate(live_idx, live_cand.value);\n"
+         "      }\n"
+         "      if (CommitSuggestionById(live_idx, composer, context, &consumed_key_size)) {"),
         ("void EngineConverter::ResetState() {\n",
-         "void EngineConverter::ResetState() {\n  fumiori_completion_id_ = -1;\n"),
+         "void EngineConverter::ResetState() {\n"
+         "  fumiori_live_candidate_id_ = -1;\n"
+         "  fumiori_prediction_ids_.clear();\n"
+         "  fumiori_prediction_prefix_key_.clear();\n"
+         "  fumiori_prediction_prefix_value_.clear();\n"
+         "  fumiori_prediction_prefix_chars_ = 0;\n"
+         "  fumiori_prediction_tail_key_.clear();\n"
+         "  fumiori_tail_prediction_expanded_ = false;\n"),
+        ("  for (size_t i = candidate_list_.next_available_id();\n"
+         "       i < segment.candidates_size(); ++i) {\n"
+         "    const converter::Candidate& c = segment.candidate(i);\n"
+         "    candidate_list_.AddCandidate(i, get_candidate_dedup_key(c));\n"
+         "    // if candidate has spelling correction attribute,\n"
+         "    // always display the candidate to let user know the\n"
+         "    // miss spelled candidate.\n"
+         "    if (i < 10 && (segment.candidate(i).attributes &\n"
+         "                   converter::Attribute::SPELLING_CORRECTION)) {\n"
+         "      candidate_list_visible_ = true;\n"
+         "    }\n"
+         "  }",
+         "  if (CheckState(SUGGESTION | PREDICTION) && segment_index_ == 0 &&\n"
+         "      !fumiori_prediction_ids_.empty()) {\n"
+         "    for (int id : fumiori_prediction_ids_) {\n"
+         "      if (id < 0 || static_cast<size_t>(id) >= segment.candidates_size()) continue;\n"
+         "      const converter::Candidate& c = segment.candidate(static_cast<size_t>(id));\n"
+         "      candidate_list_.AddCandidate(id, get_candidate_dedup_key(c));\n"
+         "    }\n"
+         "    const bool focused =\n"
+         "        (request_type_ != ConversionRequest::SUGGESTION &&\n"
+         "         request_type_ != ConversionRequest::PARTIAL_SUGGESTION &&\n"
+         "         request_type_ != ConversionRequest::PARTIAL_PREDICTION);\n"
+         "    candidate_list_.set_focused(focused);\n"
+         "    return;\n"
+         "  } else {\n"
+         "    for (size_t i = candidate_list_.next_available_id();\n"
+         "         i < segment.candidates_size(); ++i) {\n"
+         "      const converter::Candidate& c = segment.candidate(i);\n"
+         "      candidate_list_.AddCandidate(i, get_candidate_dedup_key(c));\n"
+         "      // if candidate has spelling correction attribute,\n"
+         "      // always display the candidate to let user know the\n"
+         "      // miss spelled candidate.\n"
+         "      if (i < 10 && (segment.candidate(i).attributes &\n"
+         "                     converter::Attribute::SPELLING_CORRECTION)) {\n"
+         "        candidate_list_visible_ = true;\n"
+         "      }\n"
+         "    }\n"
+         "  }"),
+        ("  const Segment& segment = segments_.conversion_segment(segment_index_);\n"
+         "  output::FillCandidateWindow(segment, candidate_list_, position,\n"
+         "                              candidate_window);",
+         "  if (CheckState(SUGGESTION | PREDICTION) && segment_index_ == 0 &&\n"
+         "      !fumiori_prediction_prefix_value_.empty()) {\n"
+         "    position = fumiori_prediction_prefix_chars_;\n"
+         "  }\n"
+         "  const Segment& segment = segments_.conversion_segment(segment_index_);\n"
+         "  output::FillCandidateWindow(segment, candidate_list_, position,\n"
+         "                              candidate_window);\n"
+         "  if (CheckState(SUGGESTION | PREDICTION) && segment_index_ == 0 &&\n"
+         "      !fumiori_prediction_prefix_value_.empty()) {\n"
+         "    for (int i = 0; i < candidate_window->candidate_size(); ++i) {\n"
+         "      auto* cand = candidate_window->mutable_candidate(i);\n"
+         "      if (absl::string_view(cand->value()).starts_with(fumiori_prediction_prefix_value_) &&\n"
+         "          cand->value().size() > fumiori_prediction_prefix_value_.size()) {\n"
+         "        cand->set_value(cand->value().substr(fumiori_prediction_prefix_value_.size()));\n"
+         "      }\n"
+         "    }\n"
+         "  }"),
         ("bool HasLiveConversionCandidateForSegments(\n"
          "    const Segments& segments, const composer::Composer& composer) {\n"
          "  return FindLiveConversionCandidateIndex(segments, composer) >= 0;\n}\n",
@@ -658,12 +1055,16 @@ def patch_checkout(checkout):
          "        auto* preedit = output->mutable_preedit();\n"
          "        FillLiveConversionPreedit(candidate, composer, preedit);\n"
          "        FillInputStrip(composer, &candidate, preedit);\n"
-         "        if (preedit->has_input_strip() && fumiori_completion_id_ >= 0 &&\n"
-         "            fumiori_completion_id_ < segments_.conversion_segment(0).candidates_size()) {\n"
-         "          const auto& predicted = segments_.conversion_segment(0).candidate(fumiori_completion_id_);\n"
-         "          if (IsFumioriExtension(predicted, candidate.key, candidate.value)) {\n"
-         "            preedit->mutable_input_strip()->set_prediction_suffix(\n"
-         "                predicted.value.substr(candidate.value.size()));\n"
+         "        if (preedit->has_input_strip() && !fumiori_prediction_ids_.empty() &&\n"
+         "            composer.GetPendingRomaji().empty()) {\n"
+         "          const int top_pred_id = fumiori_prediction_ids_[0];\n"
+         "          if (top_pred_id >= 0 &&\n"
+         "              static_cast<size_t>(top_pred_id) < segments_.conversion_segment(0).candidates_size()) {\n"
+         "            const auto& predicted = segments_.conversion_segment(0).candidate(static_cast<size_t>(top_pred_id));\n"
+         "            if (IsFumioriInlineExtension(predicted, candidate.key, candidate.value)) {\n"
+         "              preedit->mutable_input_strip()->set_prediction_suffix(\n"
+         "                  predicted.value.substr(candidate.value.size()));\n"
+         "            }\n"
          "          }\n"
          "        }\n"
          "      } else {\n"
@@ -725,7 +1126,28 @@ def patch_checkout(checkout):
     ])
     edit(checkout, "win32/tip/tip_ui_handler_conventional.cc", [
         ('#include "base/win32/com.h"',
-         '#include "base/win32/com.h"\n#include "base/win32/input_strip_diagnostics.h"'),
+         '#include <algorithm>\n#include "base/win32/com.h"\n#include "base/win32/input_strip_diagnostics.h"'),
+        ("    case commands::PREDICTION:\n"
+         "    case commands::SUGGESTION:\n"
+         "      return 0;",
+         "    case commands::PREDICTION:\n"
+         "    case commands::SUGGESTION: {\n"
+         "      if (!output.candidate_window().has_position() ||\n"
+         "          output.candidate_window().position() == 0) {\n"
+         "        return 0;\n"
+         "      }\n"
+         "      const size_t pos = static_cast<size_t>(output.candidate_window().position());\n"
+         "      if (output.has_preedit() && output.preedit().segment_size() > 0) {\n"
+         "        size_t total_chars = 0;\n"
+         "        for (int i = 0; i < output.preedit().segment_size(); ++i) {\n"
+         "          total_chars += WideCharsLen(output.preedit().segment(i).value());\n"
+         "        }\n"
+         "        if (total_chars > 0) {\n"
+         "          return std::min(pos, total_chars - 1);\n"
+         "        }\n"
+         "      }\n"
+         "      return 0;\n"
+         "    }"),
         ("ApplicationInfo* app_info, bool* no_layout) {",
          "ApplicationInfo* app_info, bool* no_layout, RECT* strip_anchor) {"),
         ("  if (hr == TF_E_NOLAYOUT) {",
@@ -734,8 +1156,24 @@ def patch_checkout(checkout):
          "  }\n"
          "  if (hr == TF_E_NOLAYOUT) {"),
         ("  RendererCommand::Rectangle* area =",
-         "  if (strip_anchor && !clipped && !::IsRectEmpty(&text_rect)) {\n"
-         "    *strip_anchor = text_rect;\n"
+         "  if (strip_anchor) {\n"
+         "    RECT full_rect = {};\n"
+         "    bool full_clipped = false;\n"
+         "    const HRESULT full_hr = has_composition\n"
+         "        ? TipRangeUtil::GetTextExt(context_view.get(), read_cookie,\n"
+         "                                   range.get(), &full_rect, &full_clipped)\n"
+         "        : E_FAIL;\n"
+         "    const LONG line_h = text_rect.bottom - text_rect.top;\n"
+         "    const LONG full_h = full_rect.bottom - full_rect.top;\n"
+         "    const bool single_line_full =\n"
+         "        SUCCEEDED(full_hr) && !full_clipped &&\n"
+         "        full_rect.right > full_rect.left && full_h > 0 &&\n"
+         "        (line_h <= 0 || full_h <= (line_h * 3) / 2 + 2);\n"
+         "    if (single_line_full) {\n"
+         "      *strip_anchor = full_rect;\n"
+         "    } else if (!clipped && !::IsRectEmpty(&text_rect)) {\n"
+         "      *strip_anchor = text_rect;\n"
+         "    }\n"
          "  }\n\n"
          "  RendererCommand::Rectangle* area ="),
         ("void UpdateCommand(TipTextService* text_service",

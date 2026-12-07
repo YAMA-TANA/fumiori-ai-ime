@@ -44,6 +44,9 @@ if ($LASTEXITCODE -ne 0) { throw 'Mozc AI prefetch patch failed' }
 python (Join-Path $RepoRoot 'scripts\patch_mozc_live_conversion.py') --checkout $Checkout
 if ($LASTEXITCODE -ne 0) { throw 'Mozc live conversion patch failed' }
 
+python (Join-Path $RepoRoot 'scripts\patch_mozc_nbest_segmentation.py') --checkout $Checkout
+if ($LASTEXITCODE -ne 0) { throw 'Mozc N-best segmentation patch failed' }
+
 python (Join-Path $RepoRoot 'scripts\patch_mozc_modeless.py') --checkout $Checkout
 if ($LASTEXITCODE -ne 0) { throw 'Mozc modeless patch failed' }
 

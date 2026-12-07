@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
-  [string]$ProductVersion = '2.4.9.0',
-  [string]$ReleaseLabel = '2.4.9-beta',
+  [string]$ProductVersion = '2.6.0.0',
+  [string]$ReleaseLabel = '2.6.0',
   [string]$MultislotModelDirectory = $env:YAMATANA_BUNDLE_MULTISLOT,
   [ValidateSet('cpu','gpu')][string]$CandidateBuildCompute = 'cpu',
   [switch]$SkipMozcDependencies

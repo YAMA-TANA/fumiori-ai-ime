@@ -22,6 +22,28 @@ import numpy as np
 LOG = logging.getLogger("yamatana_ai_ime.embedding_store")
 
 
+def _encode_vector_blob(vector: np.ndarray, *, quantize_int8: bool = False) -> bytes:
+    vec = np.asarray(vector, dtype=np.float32)
+    if not quantize_int8:
+        return vec.astype(np.float16).tobytes()
+    max_abs = float(np.max(np.abs(vec))) if vec.size else 0.0
+    scale = np.float32(max_abs / 127.0 if max_abs > 0.0 else 1.0)
+    q = np.clip(np.rint(vec / float(scale)), -127, 127).astype(np.int8)
+    return scale.tobytes() + q.tobytes()
+
+
+def _decode_vector_blob(blob: bytes, dimension: int) -> Optional[np.ndarray]:
+    n = len(blob)
+    if n == dimension * 2:
+        vec = np.frombuffer(blob, dtype=np.float16)
+        return vec.astype(np.float32, copy=True) if vec.size == dimension else None
+    if n == dimension + 4:
+        scale = float(np.frombuffer(blob, dtype=np.float32, count=1)[0])
+        q = np.frombuffer(blob, dtype=np.int8, offset=4)
+        return (q.astype(np.float32) * scale) if q.size == dimension else None
+    return None
+
+
 class PersistentEmbeddingStore:
     """Model-versioned word -> embedding dictionary backed by SQLite."""
 
@@ -104,9 +126,9 @@ class PersistentEmbeddingStore:
                     placeholders = ",".join("?" for _ in chunk)
                     rows = self._connection.execute(
                         f"SELECT word FROM candidate_embeddings WHERE model_key = ? "
-                        f"AND dimension = ? AND length(embedding) = ? "
+                        f"AND dimension = ? AND length(embedding) IN (?, ?) "
                         f"AND word IN ({placeholders})",
-                        [self.model_key, self.dimension, self.dimension * 2, *chunk],
+                        [self.model_key, self.dimension, self.dimension * 2, self.dimension + 4, *chunk],
                     ).fetchall()
                     present.update(str(row[0]) for row in rows)
         except sqlite3.Error as exc:
@@ -132,17 +154,19 @@ class PersistentEmbeddingStore:
                         [self.model_key, *chunk],
                     ).fetchall()
                     for word, dimension, blob in rows:
-                        if int(dimension) != self.dimension or len(blob) != self.dimension * 2:
+                        if int(dimension) != self.dimension:
                             continue
-                        vector = np.frombuffer(blob, dtype=np.float16)
-                        if vector.size != self.dimension:
+                        vector = _decode_vector_blob(blob, self.dimension)
+                        if vector is None:
                             continue
-                        result[str(word)] = vector.astype(np.float32, copy=True)
+                        result[str(word)] = vector
         except sqlite3.Error as exc:
             LOG.warning("could not read candidate embedding store: %s", exc)
         return result
 
-    def put_many(self, words: Iterable[str], embeddings: np.ndarray) -> None:
+    def put_many(
+        self, words: Iterable[str], embeddings: np.ndarray, *, quantize_int8: bool = False
+    ) -> None:
         if self._connection is None:
             return
         unique = [str(word) for word in words if str(word)]
@@ -157,7 +181,7 @@ class PersistentEmbeddingStore:
                 self.model_key,
                 word,
                 self.dimension,
-                np.asarray(vector, dtype=np.float16).tobytes(),
+                _encode_vector_blob(vector, quantize_int8=quantize_int8),
                 time.time(),
             )
             for word, vector in zip(unique, values)
@@ -196,10 +220,10 @@ class PersistentEmbeddingStore:
                 for word, dimension, blob in rows:
                     if int(dimension) != self.dimension:
                         continue
-                    vector = np.frombuffer(blob, dtype=np.float16)
-                    if vector.size != self.dimension:
+                    vector = _decode_vector_blob(blob, self.dimension)
+                    if vector is None:
                         continue
-                    result[str(word)] = vector.astype(np.float32, copy=True)
+                    result[str(word)] = vector
         except sqlite3.Error as exc:
             LOG.warning("could not bulk-load candidate embedding store: %s", exc)
         return result

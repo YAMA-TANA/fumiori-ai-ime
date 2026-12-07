@@ -19,6 +19,7 @@ import re
 import sys
 import threading
 import time
+import unicodedata
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 import numpy as np
@@ -267,7 +268,17 @@ class OnnxDualEncoderIMEReranker:
             resolved_model = Path(model_path)
         elif os.environ.get("YAMATANA_MULTISLOT_MODEL"):
             resolved_model = Path(os.environ["YAMATANA_MULTISLOT_MODEL"])
-        elif (bundled := _resolve_first(("models/onnx/dual-encoder-v2-70m-fp16.onnx",))) is not None:
+        elif prefer_int8 and (bundled := _resolve_first((
+            "models/onnx/dual-encoder-v2-130m-int8.onnx",
+            "models/onnx/dual-encoder-v2-70m-int8.onnx",
+            "models/onnx/dual-encoder-v2-70m-fp16.onnx",
+        ))) is not None:
+            resolved_model = bundled
+        elif (bundled := _resolve_first((
+            "models/onnx/dual-encoder-v2-130m-int8.onnx",
+            "models/onnx/dual-encoder-v2-70m-int8.onnx",
+            "models/onnx/dual-encoder-v2-70m-fp16.onnx",
+        ))) is not None:
             resolved_model = bundled
         elif use_gpu or not prefer_int8:
             resolved_model = _resolve_first((
@@ -288,9 +299,22 @@ class OnnxDualEncoderIMEReranker:
 
         if resolved_model is None or not resolved_model.exists():
             raise FileNotFoundError(f"Dual-Encoder ONNX model not found (searched roots: {_runtime_roots()})")
-        if not provider_override and requested == "auto" and resolved_model.with_name("proj_heads.npz").is_file():
-            use_gpu = False
-            gpu_provider = None
+        is_multislot_model = resolved_model.with_name("proj_heads.npz").is_file()
+        is_int8_model = "int8" in resolved_model.name.lower()
+        if not provider_override and (is_multislot_model or is_int8_model):
+            # Dynamic INT8 and Multi-Slot models run ~35-40x slower on DirectML
+            # (290-510 ms vs 7.4 ms on CPU) due to host/device quantization
+            # fallbacks. Only CUDA may accelerate them on GPU; otherwise use CPU.
+            if gpu_provider == "DmlExecutionProvider":
+                LOG.info(
+                    "Bypassing DmlExecutionProvider for %s (INT8/Multi-Slot is ~38x faster on CPU)",
+                    resolved_model.name,
+                )
+                use_gpu = False
+                gpu_provider = None
+            elif requested == "auto" and is_multislot_model:
+                use_gpu = False
+                gpu_provider = None
 
         self.model_path = str(resolved_model.resolve())
         adjacent_tokenizer = resolved_model.with_name("tokenizer.json")
@@ -312,10 +336,10 @@ class OnnxDualEncoderIMEReranker:
         options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         options.intra_op_num_threads = min(8, max(2, os.cpu_count() or 2))
         options.inter_op_num_threads = 1
-        if not use_gpu and resolved_model.with_name("proj_heads.npz").is_file():
-            # Short batch-1 sequences spend more time coordinating a large
-            # thread pool than computing on the Windows CPU.
-            options.intra_op_num_threads = 2
+        if not use_gpu and is_multislot_model:
+            # Batch-1 Multi-Slot INT8 peaks at 4 threads on desktop CPUs (~7.4ms
+            # vs ~21ms with 6+ threads due to thread-pool/E-core coordination).
+            options.intra_op_num_threads = min(4, max(2, (os.cpu_count() or 2) // 2))
             options.add_session_config_entry("session.intra_op.allow_spinning", "0")
         if cpu_threads is not None:
             options.intra_op_num_threads = cpu_threads
@@ -338,6 +362,7 @@ class OnnxDualEncoderIMEReranker:
         )) else "cpu"
         self.model_architecture = "v1"
         self._slot_tokenizer = None
+        self._proj_dim = 384
         outputs = {output.name: output for output in self.session.get_outputs()}
         if "embeddings" not in outputs and "last_hidden_state" in outputs:
             from ranker.multislot import RuntimeTokenizer
@@ -353,10 +378,16 @@ class OnnxDualEncoderIMEReranker:
                     )
                     for head in ("slot_head", "candidate_head")
                 }
+            proj_dims = set()
             for weight, bias in self._projection_heads.values():
-                if (weight.shape != (width, width) or bias.shape != (width,)
+                if (weight.ndim != 2 or bias.ndim != 1
+                        or weight.shape[1] != width or bias.shape != (weight.shape[0],)
                         or not np.isfinite(weight).all() or not np.isfinite(bias).all()):
                     raise ValueError(f"Invalid Multi-Slot projection heads in {path}")
+                proj_dims.add(int(weight.shape[0]))
+            if len(proj_dims) != 1:
+                raise ValueError(f"Mismatched Multi-Slot projection output dims in {path}: {proj_dims}")
+            self._proj_dim = next(iter(proj_dims))
             self.model_architecture = "v2-multislot"
         elif "embeddings" not in outputs:
             raise ValueError(f"No supported outputs in ONNX model {resolved_model}")
@@ -405,12 +436,12 @@ class OnnxDualEncoderIMEReranker:
             or store_override
             or (product_data_dir() / "candidate_embeddings.sqlite3")
         )
-        self.candidate_store = PersistentEmbeddingStore(store_path, model_key)
+        self.candidate_store = PersistentEmbeddingStore(store_path, model_key, dimension=self._proj_dim)
         self.bundled_candidate_store = None
         dictionary = resolved_model.with_name("candidate_vectors.sqlite3")
         if self._slot_tokenizer is not None and bundled_dictionary and dictionary.is_file():
             self.bundled_candidate_store = PersistentEmbeddingStore(
-                dictionary, model_key, dimension=width, read_only=True,
+                dictionary, model_key, dimension=self._proj_dim, read_only=True,
             )
         self.user_corrections: dict[tuple[str, str], str] = (
             self.candidate_store.load_user_corrections()
@@ -449,6 +480,9 @@ class OnnxDualEncoderIMEReranker:
         self._context_prefetch_worker: Optional[threading.Thread] = None
         self._pending_candidate_prefetch: Optional[Dict[str, Any]] = None
         self._candidate_prefetch_worker: Optional[threading.Thread] = None
+        self._multislot_async_words: deque[str] = deque()
+        self._multislot_async_lock = threading.Lock()
+        self._multislot_async_worker: Optional[threading.Thread] = None
         self._context_prefetch_signature: tuple[str, ...] = ()
         self._last_live_activity_at: float = 0.0
 
@@ -465,9 +499,9 @@ class OnnxDualEncoderIMEReranker:
             self._candidate_warmup_worker.start()
 
     def encode_texts(self, texts: list[str], max_length: int = 48) -> np.ndarray:
-        """Encode a batch of texts into normalized embedding vectors (N x 384)."""
+        """Encode a batch of texts into normalized embedding vectors (N x proj_dim)."""
         if not texts:
-            return np.empty((0, 384), dtype=np.float32)
+            return np.empty((0, getattr(self, "_proj_dim", 384)), dtype=np.float32)
 
         # Tokenizer truncation is mutable, so serialize model calls while
         # allowing the pipe thread and the latest-prefetch worker to coexist.
@@ -509,6 +543,36 @@ class OnnxDualEncoderIMEReranker:
                 "input_ids": np.asarray([ids], dtype=np.int64), "attention_mask": attention,
             }, context=True)[0, positions].astype(np.float32)
         return self._project_multislot(hidden, "slot_head")
+
+    def encode_slots_batch(
+        self, items: Sequence[tuple[str, Sequence[str], str]]
+    ) -> list[np.ndarray]:
+        """Batch-encode multiple (before, readings, after) paths in one ONNX forward."""
+        from ranker.multislot import pack_slots
+
+        if not items:
+            return []
+        if len(items) == 1:
+            b, r, a = items[0]
+            return [self.encode_slots(b, r, a)]
+        packed = [pack_slots(self._slot_tokenizer, b, r, a) for b, r, a in items]
+        pad_id = int(getattr(self._slot_tokenizer, "pad_token_id", 0) or 0)
+        max_len = max(len(ids) for ids, _ in packed)
+        batch_ids = np.full((len(packed), max_len), pad_id, dtype=np.int64)
+        batch_mask = np.zeros((len(packed), max_len), dtype=np.int64)
+        for row_idx, (ids, _) in enumerate(packed):
+            batch_ids[row_idx, :len(ids)] = ids
+            batch_mask[row_idx, :len(ids)] = 1
+        with self._model_access(context=True):
+            hidden = self._run_onnx(
+                "last_hidden_state",
+                {"input_ids": batch_ids, "attention_mask": batch_mask},
+                context=True,
+            ).astype(np.float32)
+        out: list[np.ndarray] = []
+        for row_idx, (_, positions) in enumerate(packed):
+            out.append(self._project_multislot(hidden[row_idx, positions], "slot_head"))
+        return out
 
     @contextmanager
     def _model_access(self, *, context: bool):
@@ -564,8 +628,46 @@ class OnnxDualEncoderIMEReranker:
         if persist:
             self.candidate_store.put_many(missing, embeddings)
 
+    def _queue_multislot_candidate_prefetch(self, words: Sequence[str], *, persist: bool = True) -> None:
+        if not words:
+            return
+        with self._multislot_async_lock:
+            existing = set(self._multislot_async_words)
+            for word in words:
+                if word and word not in existing:
+                    self._multislot_async_words.append(word)
+                    existing.add(word)
+            while len(self._multislot_async_words) > 256:
+                self._multislot_async_words.popleft()
+            if self._multislot_async_worker is None or not self._multislot_async_worker.is_alive():
+                self._multislot_async_worker = threading.Thread(
+                    target=self._run_multislot_candidate_prefetch,
+                    kwargs={"persist": persist},
+                    name="yamatana-multislot-cand-prefetch",
+                    daemon=True,
+                )
+                self._multislot_async_worker.start()
+
+    def _run_multislot_candidate_prefetch(self, *, persist: bool = True) -> None:
+        while True:
+            batch: list[str] = []
+            with self._multislot_async_lock:
+                while self._multislot_async_words and len(batch) < 16:
+                    batch.append(self._multislot_async_words.popleft())
+            if not batch:
+                return
+            try:
+                self._multislot_candidate_embeddings(batch, persist=persist, max_inline_encode=None)
+            except Exception:
+                LOG.debug("multislot background candidate prefetch failed", exc_info=True)
+                return
+
     def _multislot_candidate_embeddings(
-        self, words: Sequence[str], *, persist: bool = True,
+        self,
+        words: Sequence[str],
+        *,
+        persist: bool = True,
+        max_inline_encode: Optional[int] = None,
     ) -> dict[str, np.ndarray]:
         # Serialize the lookup/encode/persist sequence for true misses. Context
         # inference runs before entering this lock and between encoder batches.
@@ -587,6 +689,11 @@ class OnnxDualEncoderIMEReranker:
             self._bump_stat("candidate_misses", len(pending))
             self._bump_stat("candidate_hits", len(unique) - len(pending))
             supplied.update(persisted)
+            deferred: list[str] = []
+            if max_inline_encode is not None and len(pending) > max_inline_encode:
+                deferred = pending[max_inline_encode:]
+                pending = pending[:max_inline_encode]
+                self._bump_stat("candidate_deferred_async", len(deferred))
             for start in range(0, len(pending), 16):
                 batch = pending[start:start + 16]
                 embeddings = self.encode_texts(batch, max_length=24)
@@ -600,7 +707,9 @@ class OnnxDualEncoderIMEReranker:
                 while len(self.candidate_cache) > 16_384:
                     self.candidate_cache.popitem(last=False)
             vectors.update(supplied)
-            return vectors
+        if deferred:
+            self._queue_multislot_candidate_prefetch(deferred, persist=persist)
+        return vectors
 
     def get_candidate_embedding(self, word: str) -> np.ndarray:
         """Get candidate embedding with transparent in-memory caching."""
@@ -740,9 +849,26 @@ class OnnxDualEncoderIMEReranker:
             for w in words
         ]
         has_custom_bonus = any(abs(v) > 1e-6 for v in custom_bonuses.values())
-        has_modeless_signal = any(abs(v) > 1e-6 for v in width_scores) or any(
-            v > 0.0 for v in english_scores
-        )
+        has_width_signal = any(abs(v) > 1e-6 for v in width_scores)
+        has_english_signal = any(v > 0.0 for v in english_scores)
+        if (
+            explicit_preferred is None
+            and not has_custom_bonus
+            and not has_english_signal
+            and has_width_signal
+            and (prefix or suffix)
+        ):
+            # When multiple semantically distinct non-kana NFKC candidates exist
+            # (e.g. 中5日 vs 15日, 3時 vs 惨事), never short-circuit the AI ranker
+            # solely because one candidate has a fullwidth twin (中5日 / 中５日).
+            distinct_content = {
+                unicodedata.normalize("NFKC", w)
+                for w in words
+                if w and not all("\u3040" <= ch <= "\u30ff" or ch == "ー" for ch in w)
+            }
+            if len(distinct_content) >= 2:
+                has_width_signal = False
+        has_modeless_signal = has_width_signal or has_english_signal
         if explicit_preferred is None and not has_custom_bonus and not has_modeless_signal:
             return None
 
@@ -786,7 +912,10 @@ class OnnxDualEncoderIMEReranker:
             timings = {name: list(values) for name, values in self._timings.items()}
         stats["model_architecture"] = getattr(self, "model_architecture", "v1")
         with self._cache_lock:
-            stats["context_cache_size"] = len(self.context_cache)
+            if stats["model_architecture"] == "v2-multislot" and hasattr(self, "_multislot_cache"):
+                stats["context_cache_size"] = len(self._multislot_cache)
+            else:
+                stats["context_cache_size"] = len(self.context_cache)
             stats["candidate_cache_size"] = len(self.candidate_cache)
             stats["user_corrections_count"] = len(self.user_corrections)
         ctx_total = stats["context_hits"] + stats["context_misses"]

@@ -30,7 +30,8 @@ class InputStripWindow {
 
   HWND window_ = nullptr;
   int dpi_ = 96;
-  int font_size_ = 12;
+  int font_size_ = 14;
+  int composition_width_ = 0;
   const bool prediction_;
   commands::Preedit::InputStrip strip_;
 };

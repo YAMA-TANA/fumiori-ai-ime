@@ -23,15 +23,28 @@ from peft import get_peft_model_state_dict, set_peft_model_state_dict
 
 
 class MultiSlotEncoder(nn.Module):
-    def __init__(self, backbone):
+    def __init__(self, backbone, proj_dim: int | None = None):
         super().__init__()
         self.backbone = backbone
         width = backbone.config.hidden_size
-        self.slot_head = nn.Linear(width, width)
-        self.candidate_head = nn.Linear(width, width)
-        for head in (self.slot_head, self.candidate_head):
-            nn.init.eye_(head.weight)
-            nn.init.zeros_(head.bias)
+        out_dim = int(proj_dim) if proj_dim is not None else width
+        self.proj_dim = out_dim
+        self.slot_head = nn.Linear(width, out_dim)
+        self.candidate_head = nn.Linear(width, out_dim)
+        if width == out_dim:
+            for head in (self.slot_head, self.candidate_head):
+                nn.init.eye_(head.weight)
+                nn.init.zeros_(head.bias)
+        else:
+            # Share an initial semi-orthogonal projection between both heads so
+            # pre-trained Dual-Encoder cosine geometry (e.g. ruri-v3-130m 768->384)
+            # is preserved at step 0 instead of scrambled by mismatched random maps.
+            shared = torch.empty(out_dim, width)
+            nn.init.orthogonal_(shared)
+            for head in (self.slot_head, self.candidate_head):
+                with torch.no_grad():
+                    head.weight.copy_(shared)
+                    head.bias.zero_()
 
     def hidden(self, ids, mask):
         return self.backbone(input_ids=ids, attention_mask=mask).last_hidden_state
@@ -46,22 +59,41 @@ class MultiSlotEncoder(nn.Module):
         return F.normalize(self.candidate_head(F.layer_norm(pooled, (pooled.shape[-1],))).float())
 
 
-def make_batch(samples, tokenizer):
-    rows, indices, words, targets, teachers = [], [], {}, [], []
+def make_batch(samples, tokenizer, max_candidates=10, return_mozc_flags=False, mix_kanji_prob=0.0, rng=None):
+    import random as _random
+    r = rng if rng is not None else _random
+    rows, indices, words, targets, teachers, mozc_gold_flags = [], [], {}, [], [], []
     for row, sample in enumerate(samples):
         slots = sample["slots"]
+        slot_inputs = [slot["read"] for slot in slots]
+        # Task 3.2 training alignment: for a fraction of multi-slot examples,
+        # replace a subset of slots with their gold kanji surface so conditional
+        # 2-pass refinement sees zero input distribution shift.
+        fixed_mask = [False] * len(slots)
+        if mix_kanji_prob > 0.0 and len(slots) >= 2 and r.random() < mix_kanji_prob:
+            amb = [i for i, s in enumerate(slots) if len(s["candidates"]) >= 2]
+            if len(amb) >= 2:
+                # Keep at least 1 ambiguous slot as hiragana to supervise; convert 1..half others to gold kanji
+                n_fix = r.randint(1, max(1, len(amb) // 2))
+                for fi in r.sample(amb, n_fix):
+                    slot_inputs[fi] = slots[fi]["candidates"][0]
+                    fixed_mask[fi] = True
         ids, positions = pack_slots(
             tokenizer, sample.get("preceding_text", ""),
-            [slot["read"] for slot in slots], sample.get("following_text", ""),
+            slot_inputs, sample.get("following_text", ""),
         )
         rows.append(torch.tensor(ids))
-        for position, slot in zip(positions, slots):
-            candidates = slot["candidates"][:10]
+        for s_idx, (position, slot) in enumerate(zip(positions, slots)):
+            if fixed_mask[s_idx]:
+                continue
+            candidates = slot["candidates"][:max_candidates]
             if len(candidates) < 2:
                 continue
             indices.append((row, position))
             targets.append([words.setdefault(word, len(words)) for word in candidates])
-            teachers.append(slot.get("teacher_probs"))
+            tp = slot.get("teacher_probs")
+            teachers.append(tp[:len(candidates)] if tp is not None else None)
+            mozc_gold_flags.append(bool(slot.get("mozc_top1_gold", False)))
 
     input_ids = pad_sequence(rows, batch_first=True, padding_value=tokenizer.pad_token_id)
     candidate_ids = tokenizer(list(words), padding=True, truncation=True, max_length=24, return_tensors="pt")
@@ -73,10 +105,13 @@ def make_batch(samples, tokenizer):
             if len(teacher) != len(targets[row]) or not torch.isfinite(teacher).all() or teacher.min() < 0 or teacher.sum() <= 0:
                 raise ValueError("invalid teacher_probs")
             soft[row, :len(teacher)] = teacher / teacher.sum()
-    return (
+    base_tuple = (
         input_ids, input_ids.ne(tokenizer.pad_token_id).long(), torch.tensor(indices),
         candidate_ids.input_ids, candidate_ids.attention_mask, candidate_indices, soft,
     )
+    if return_mozc_flags:
+        return (*base_tuple, torch.tensor(mozc_gold_flags, dtype=torch.bool))
+    return base_tuple
 
 
 def run_scores(model, batch, device, amp_dtype=torch.float16):
@@ -176,6 +211,8 @@ def main():
     parser.add_argument("--lora-r", type=int, default=8)
     parser.add_argument("--lora-alpha", type=int, default=16)
     parser.add_argument("--unfreeze-embeddings", action="store_true")
+    parser.add_argument("--proj-dim", type=int, default=None,
+                        help="Output projection dimension (e.g. 384 for 130M 768->384 bottleneck)")
     parser.add_argument("--precision", choices=["auto", "fp16", "bf16"], default="auto")
     parser.add_argument("--validation", type=Path)
     parser.add_argument("--validation-limit", type=int, default=192)
@@ -234,7 +271,7 @@ def main():
             if "lora_" in name and ".layers." in name:
                 layer = int(name.split(".layers.", 1)[1].split(".", 1)[0])
                 parameter.requires_grad_(layer >= backbone.config.num_hidden_layers - layers)
-    model = MultiSlotEncoder(encoder).to(device)
+    model = MultiSlotEncoder(encoder, proj_dim=args.proj_dim).to(device)
     if args.resume:
         heads = torch.load(args.resume / "heads.pt", map_location="cpu", weights_only=True)
         for name, state in heads.items():

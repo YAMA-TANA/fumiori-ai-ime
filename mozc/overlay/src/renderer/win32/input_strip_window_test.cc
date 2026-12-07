@@ -59,13 +59,23 @@ TEST(InputStripWindowTest, FollowsCaretWithoutActivatingAndHidesOnEmptyInput) {
   reading.set_last_input_index(11);
   reading.set_recent_keys("isak");
   reading.set_backspace_target("k");
+  auto* seg0 = reading.add_segments();
+  seg0->set_reading("にほんの");
+  seg0->set_surface_chars(3);
+  auto* seg1 = reading.add_segments();
+  seg1->set_reading("けいざい");
+  seg1->set_surface_chars(2);
+  auto* seg2 = reading.add_segments();
+  seg2->set_reading("せいさ");
+  seg2->set_surface_chars(3);
 
   const RECT work{0, 0, 1000, 600};
   const RECT caret{120, 100, 120, 123};
   const RECT initial = window.Update(reading, caret, work, 96);
   EXPECT_EQ(initial.left, caret.left);
   EXPECT_LT(initial.bottom, caret.top);
-  EXPECT_LE(initial.bottom - initial.top, 20);
+  EXPECT_GE(initial.bottom - initial.top, 24);
+  EXPECT_LE(initial.bottom - initial.top, 36);
   const HWND handle = FindWindowW(L"FumioriInputStrip", nullptr);
   ASSERT_NE(handle, nullptr);
   EXPECT_TRUE(IsWindowVisible(handle));
@@ -85,6 +95,27 @@ TEST(InputStripWindowTest, FollowsCaretWithoutActivatingAndHidesOnEmptyInput) {
   EXPECT_FALSE(IsWindowVisible(handle));
 }
 
+TEST(InputStripWindowTest, CentersAndMatchesWidthOverCompositionAnchor) {
+  InputStripWindow window;
+  commands::Preedit::InputStrip reading;
+  reading.set_reading("きょうは");
+  const RECT work{0, 0, 1000, 600};
+
+  // Wide composition: strip expands to match the composition span and centers cleanly.
+  const RECT wide_comp{200, 120, 420, 144};
+  const RECT wide_bounds = window.Update(reading, wide_comp, work, 96);
+  EXPECT_EQ(wide_bounds.left, wide_comp.left);
+  EXPECT_EQ(wide_bounds.right, wide_comp.right);
+  EXPECT_LT(wide_bounds.bottom, wide_comp.top);
+
+  // Narrow composition: strip centers horizontally around the composition midpoint.
+  const RECT narrow_comp{300, 120, 336, 144};
+  const RECT narrow_bounds = window.Update(reading, narrow_comp, work, 96);
+  const int comp_mid = (narrow_comp.left + narrow_comp.right) / 2;
+  const int strip_mid = (narrow_bounds.left + narrow_bounds.right) / 2;
+  EXPECT_NEAR(strip_mid, comp_mid, 1);
+}
+
 TEST(InputStripWindowTest, CompactReadingHandlesLongInputAndPendingRomaji) {
   InputStripWindow window;
   commands::Preedit::InputStrip reading;
@@ -93,8 +124,7 @@ TEST(InputStripWindowTest, CompactReadingHandlesLongInputAndPendingRomaji) {
   reading.set_reading("に");
   reading.set_pending_romaji("h");
   const RECT short_bounds = window.Update(reading, anchor, work, 96);
-  EXPECT_EQ(short_bounds.left, anchor.left);
-  EXPECT_LT(short_bounds.right - short_bounds.left, 50);
+  EXPECT_LT(short_bounds.right - short_bounds.left, 90);
   EXPECT_LT(short_bounds.bottom, anchor.top);
   std::string long_reading;
   for (int i = 0; i < 100; ++i) long_reading += "にほんご";

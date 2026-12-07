@@ -227,12 +227,12 @@ class RankerTests(unittest.TestCase):
                 "read": "はな",
                 "candidates": [
                     {"id": f"c{i}", "text": f"候補{i}", "rank": i + 1}
-                    for i in range(10)
+                    for i in range(20)
                 ],
             }],
         }
         self.assertEqual(
-            len(validate_batch_request(req)["segments"][0]["candidates"]), 10
+            len(validate_batch_request(req)["segments"][0]["candidates"]), 20
         )
         output = process_line(
             (json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"),
@@ -243,7 +243,7 @@ class RankerTests(unittest.TestCase):
             len(json.loads(output)["segments"]), 1
         )
         req["segments"][0]["candidates"].append(
-            {"id": "c10", "text": "候補10", "rank": 11}
+            {"id": "c20", "text": "候補20", "rank": 21}
         )
         with self.assertRaises(ProtocolError):
             validate_batch_request(req)

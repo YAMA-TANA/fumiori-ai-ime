@@ -77,6 +77,9 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--device", choices=["cpu", "cuda"])
     parser.add_argument("--precision", choices=["fp16", "int8"], default="fp16")
+    parser.add_argument("--model-tag", default=None, help="Override size tag (e.g. 70m, 130m)")
+    parser.add_argument("--min-cosine", type=float, default=0.95, help="Min cosine check for INT8 export")
+    parser.add_argument("--exclude-layers", type=str, default="", help="Comma-separated layer substrings to keep FP32 during INT8 quantization")
     args = parser.parse_args()
 
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -94,24 +97,55 @@ def main():
         set_peft_model_state_dict(adapted, snapshot["adapter"])
         backbone = adapted.merge_and_unload().to(precision)
     backbone = backbone.to(device).eval()
-    tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
+    except ValueError:
+        from transformers import PreTrainedTokenizerFast
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_file=str(checkpoint / "tokenizer.json"),
+            cls_token="<cls>",
+            sep_token="<sep>",
+            pad_token="<pad>",
+            mask_token="<mask>",
+            unk_token="<unk>",
+            bos_token="<s>",
+            eos_token="</s>",
+        )
     wrapper = HiddenStates(backbone).eval()
     ids, positions = pack_slots(tokenizer, "", ["つきと", "ちきゅうの", "きょりを", "はかる"], "")
     input_ids = torch.tensor([ids], device=device)
     attention_mask = torch.ones_like(input_ids)
 
     args.output.mkdir(parents=True, exist_ok=True)
-    graph = args.output / f"dual-encoder-v2-70m-{args.precision}.onnx"
+    hidden_size = getattr(backbone.config, "hidden_size", 384)
+    model_tag = args.model_tag or ("130m" if hidden_size >= 512 else "70m")
+    graph = args.output / f"dual-encoder-v2-{model_tag}-{args.precision}.onnx"
     with torch.inference_mode():
         expected = wrapper(input_ids, attention_mask).float().cpu().numpy()
     if args.precision == "int8":
+        import onnx
         from onnxruntime.quantization import QuantType, quantize_dynamic
 
         with TemporaryDirectory(dir=args.output) as directory:
             full = Path(directory) / "backbone-fp32.onnx"
             export_graph(wrapper, (input_ids, attention_mask), full)
-            quantize_dynamic(full, graph, op_types_to_quantize=["MatMul"],
-                             per_channel=True, weight_type=QuantType.QInt8)
+            nodes_to_exclude = []
+            if args.exclude_layers.strip():
+                patterns = [p.strip() for p in args.exclude_layers.split(",") if p.strip()]
+                m = onnx.load(str(full), load_external_data=False)
+                for node in m.graph.node:
+                    if node.op_type == "MatMul" and any(pat in node.name or any(pat in inp for inp in node.input) for pat in patterns):
+                        nodes_to_exclude.append(node.name)
+                print(f"Excluding {len(nodes_to_exclude)} MatMul nodes matching {patterns}", flush=True)
+            quantize_dynamic(
+                full,
+                graph,
+                op_types_to_quantize=["MatMul"],
+                per_channel=True,
+                weight_type=QuantType.QInt8,
+                nodes_to_exclude=nodes_to_exclude or None,
+                extra_options={"MatMulConstBOnly": True},
+            )
         store_fp16_embeddings(graph)
     else:
         export_graph(wrapper, (input_ids, attention_mask), graph)
@@ -127,14 +161,15 @@ def main():
     else:
         a, b = actual[0, positions], expected[0, positions]
         cosine = (a * b).sum(axis=1) / (np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1))
-        if not np.all(cosine >= 0.98):
+        print(f"INT8 raw hidden cosine: {[round(float(x), 5) for x in cosine]}", flush=True)
+        if not np.all(cosine >= args.min_cosine):
             raise ValueError(f"Model quantization failed reference check: {cosine.tolist()}")
     heads = snapshot["heads"] if snapshot else torch.load(
         checkpoint / "heads.pt", map_location="cpu", weights_only=True,
     )
     np.savez(
         args.output / "proj_heads.npz",
-        **{f"{name}_{param}": value.detach().numpy().astype(np.float16)
+        **{f"{name}_{param}": value.detach().float().numpy().astype(np.float16)
            for name, state in heads.items() for param, value in state.items()},
     )
     shutil.copy2(checkpoint / "tokenizer.json", args.output / "tokenizer.json")

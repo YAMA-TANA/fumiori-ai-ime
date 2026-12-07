@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Fumiori AI IMEはMozcの変換候補をDual-Encoder 70MのローカルAIで文脈に合わせて並べ替えるWindows向け日本語IME。v2.1.1-betaのモデル同梱MSIを公開中。入力内容はPC外へ送信しません。">
+  <meta name="description" content="Fumiori AI IMEはMozcの変換候補をModernBERT 130M Multi-Slot Dual-EncoderのローカルAIで文脈に合わせて並べ替えるWindows向け日本語IME。v2.6.0のモデル同梱MSIを公開中。入力内容はPC外へ送信しません。">
   <meta name="theme-color" content="#101522">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Fumiori AI IME — 文脈を見て、変換候補を選び直す">
-  <meta property="og:description" content="Mozc × Dual-Encoder 70M。ローカル推論、最大10候補の再順位付け。Windows向けv2.1.1-betaを公開中。">
+  <meta property="og:description" content="Mozc × ModernBERT 130M Multi-Slot Dual-Encoder。ローカル推論、ライブ変換・最大20候補の再順位付け。Windows向けv2.6.0を公開中。">
   <title>Fumiori AI IME — 文脈を見て、変換候補を選び直す</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23e9cf45'/%3E%3Cpath d='M19 14h29v9H29v8h16v9H29v11H19z' fill='%23131a29'/%3E%3C/svg%3E">
   <style>html{background:#0d1220}body{margin:0;background:#f6f3e8;color:#172033;font-family:"Yu Gothic UI","Hiragino Sans","Noto Sans JP",system-ui,sans-serif}.hero{background:#0d1220;color:#fff}.site-header{min-height:72px}.shell{width:min(1180px,calc(100% - 40px));margin:auto}</style>
@@ -22,7 +22,7 @@
     <div class="shell nav">
       <a class="brand" href="#top" aria-label="Fumiori AI IME トップ">
         <span class="brand-mark" aria-hidden="true">F</span>
-        <span class="brand-copy"><strong>Fumiori AI IME</strong><span>Mozc-based · Public Beta</span></span>
+        <span class="brand-copy"><strong>Fumiori AI IME</strong><span>Mozc-based · v2.6.0</span></span>
       </a>
       <nav class="nav-links" aria-label="メインナビゲーション">
         <a href="#demo">変換デモ</a><a href="#examples">実例集</a><a href="#performance">特徴</a><a href="#design">仕組み</a><a href="#privacy">プライバシー</a><a href="#start">ダウンロード</a>
@@ -35,14 +35,14 @@
       <div class="hero-glow glow-a" aria-hidden="true"></div><div class="hero-glow glow-b" aria-hidden="true"></div><div class="hero-gridlines" aria-hidden="true"></div>
       <div class="shell hero-grid">
         <div class="hero-copy reveal">
-          <div class="eyebrow"><span class="live-dot"></span> Windows 10 / 11 · v2.1.1-beta · 未署名</div>
+          <div class="eyebrow"><span class="live-dot"></span> Windows 10 / 11 · v2.6.0 · 未署名</div>
           <h1>変換候補を、<br><span>文脈でもう一度考える。</span></h1>
-          <p class="hero-lead">たとえば「はかった」。距離なら「測った」、時間なら「計った」、重さなら「量った」。<strong>Fumiori AI IME</strong>はMozcが作った候補を<strong>Dual-Encoder 70MのローカルAI</strong>で並べ直します。</p>
+          <p class="hero-lead">たとえば「はかった」。距離なら「測った」、時間なら「計った」、重さなら「量った」。<strong>Fumiori AI IME</strong>はMozcが作った候補を<strong>ModernBERT 130M Multi-Slot Dual-EncoderのローカルAI</strong>で並べ直します。</p>
           <div class="hero-actions">
-            <a class="button button-primary" href="https://github.com/YAMA-TANA/fumiori-ai-ime/releases/download/v2.1.1-beta/Yamatana-AI-IME-MOZC-Ver-2.1.1-beta-x64.msi">フルMSIをダウンロード <span aria-hidden="true">→</span></a>
+            <a class="button button-primary" href="https://github.com/YAMA-TANA/fumiori-ai-ime/releases/download/v2.6.0/Yamatana-AI-IME-MOZC-Ver-2.6.0-x64.msi">フルMSIをダウンロード <span aria-hidden="true">→</span></a>
             <a class="button button-secondary" href="#examples">変換例をもっと見る</a>
           </div>
-          <div class="hero-trust"><span><b>70M</b> Dual-Encoder</span><span><b>最大10候補</b> 再順位付け</span><span><b>Local</b> inference</span></div>
+          <div class="hero-trust"><span><b>130M</b> Multi-Slot Dual-Encoder</span><span><b>最大20候補</b> 再順位付け</span><span><b>Local</b> inference</span></div>
         </div>
         <div class="hero-product reveal" id="demo">
           <div class="product-halo" aria-hidden="true"></div>
@@ -56,13 +56,13 @@
               <div class="inference-line"><span class="shield">◆</span><strong>入力内容はPC内で処理</strong><span>ONNX Runtime · Dual-Encoder</span></div>
             </div>
           </div>
-          <div class="metric-float metric-float-a"><small>reranker</small><strong>70M</strong><span>Dual-Encoder</span></div>
-          <div class="metric-float metric-float-b"><small>candidate ranking</small><strong>最大10件</strong><span>inner product</span></div>
+          <div class="metric-float metric-float-a"><small>reranker</small><strong>130M</strong><span>Multi-Slot</span></div>
+          <div class="metric-float metric-float-b"><small>candidate ranking</small><strong>最大20件</strong><span>inner product</span></div>
         </div>
       </div>
       <div class="shell hero-footnote">Mozcのかな漢字変換を置き換えるのではなく、候補順位をAIで補正する設計です。表示デモは仕組みを説明する例で、すべての入力結果を保証するものではありません。</div>
     </section>
-    <section class="proof-strip"><div class="shell proof-grid"><div><small>Standard engine</small><strong>Dual-Encoder</strong><span>70M local model</span></div><div><small>Candidate ranking</small><strong>最大10件</strong><span>Mozcの候補を利用</span></div><div><small>Candidate cache</small><strong>最大50万語</strong><span>固定候補ベクトル</span></div><div><small>Latest beta</small><strong>v2.1.1</strong><span>Windows x64 フルMSI</span></div></div></section>
+    <section class="proof-strip"><div class="shell proof-grid"><div><small>Standard engine</small><strong>Multi-Slot</strong><span>130M local model</span></div><div><small>Candidate ranking</small><strong>最大20件</strong><span>Mozcの候補を利用</span></div><div><small>Candidate vectors</small><strong>計算済み同梱</strong><span>ウォームアップ不要</span></div><div><small>Latest release</small><strong>v2.6.0</strong><span>Windows x64 フルMSI</span></div></div></section>
     <section class="section intro-section">
       <div class="shell split-heading reveal"><div><span class="kicker">WHY RERANKING</span><h2>日本語入力に必要なのは、<br>文章を作るAIとは限りません。</h2></div><div class="split-copy"><p>Mozcの変換候補を活かしながら、文章に合う順番へ並べ直します。文章や未収録の単語をAIが自由生成する方式ではありません。</p><p>標準エンジンのDual-Encoderは文脈と候補を別々にベクトル化するため、文脈を候補ごとに繰り返し処理せず、候補側の計算結果も再利用できます。</p></div></div>
       <div class="shell journey reveal"><div class="journey-node"><span>01</span><strong>かな入力</strong><small>はかった</small></div><div class="journey-arrow">→</div><div class="journey-node"><span>02</span><strong>Mozc</strong><small>候補を生成</small></div><div class="journey-arrow">→</div><div class="journey-node highlighted"><span>03</span><strong>Dual-Encoder</strong><small>文脈と候補を比較</small></div><div class="journey-arrow">→</div><div class="journey-node"><span>04</span><strong>変換候補</strong><small>測った</small></div></div>
@@ -94,27 +94,27 @@
       </div>
     </div></section>
     <section class="section performance-section" id="performance"><div class="performance-glow" aria-hidden="true"></div><div class="shell">
-      <div class="section-heading on-dark reveal"><span class="kicker">CURRENT BETA · v2.1.1</span><h2>文脈は一度、<br>候補は再利用。</h2><p>従来のCross-Encoderでは候補ごとに文脈も含めて推論していました。現在の標準エンジンはDual-Encoder 70M。文脈と候補を分離し、候補側のベクトル先読み・キャッシュで変換時の計算を減らします。</p></div>
+      <div class="section-heading on-dark reveal"><span class="kicker">LATEST RELEASE · v2.6.0</span><h2>文脈は一度、<br>候補は再利用。</h2><p>従来のCross-Encoderでは候補ごとに文脈も含めて推論していました。現在の標準エンジンはModernBERT 130M Multi-Slot Dual-Encoder。文脈と候補を分離し、計算済みの候補ベクトル同梱とライブ変換最適化で変換時の計算を減らします。</p></div>
       <div class="performance-grid reveal">
-        <article class="perf-card perf-card-main"><div class="perf-card-head"><span>STANDARD RERANKER</span><strong>Dual-Encoder</strong></div><div class="size-comparison"><div class="size-item"><div class="size-label"><span>文脈</span><strong>一度ベクトル化</strong></div><div class="size-track"><span class="teacher-bar"></span></div><small>変換候補と比較</small></div><div class="size-item"><div class="size-label"><span>候補</span><strong>事前計算・再利用</strong></div><div class="size-track"><span class="student-bar"></span></div><small>内積で再順位付け</small></div></div><div class="big-number"><strong>70M</strong><span>標準モデルの規模</span></div></article>
-        <article class="perf-card score-card"><div class="perf-card-head"><span>MOZC CANDIDATES</span><strong>v2.1.1-beta</strong></div><div class="score-ring" style="--score:100"><div><strong>10<small>件</small></strong><span>最大候補数</span></div></div><div class="score-compare"><span>AI停止・失敗時</span><strong>Mozcへ</strong></div><p>候補を新たに生成せず、Mozc候補の順序を調整します。</p></article>
-        <article class="perf-card score-card gpu-card"><div class="perf-card-head"><span>VECTOR CACHE</span><strong>SQLite</strong></div><div class="score-ring" style="--score:100"><div><strong>50<small>万語</small></strong><span>固定候補の上限</span></div></div><div class="score-compare"><span>入力内容とAI推論</span><strong>ローカル</strong></div><p>固定候補ベクトルをバックグラウンドで保持し、次回以降に活用します。</p></article>
+        <article class="perf-card perf-card-main"><div class="perf-card-head"><span>STANDARD RERANKER</span><strong>Multi-Slot Dual-Encoder</strong></div><div class="size-comparison"><div class="size-item"><div class="size-label"><span>文脈</span><strong>一度ベクトル化</strong></div><div class="size-track"><span class="teacher-bar"></span></div><small>変換候補と比較</small></div><div class="size-item"><div class="size-label"><span>候補</span><strong>事前計算・同梱</strong></div><div class="size-track"><span class="student-bar"></span></div><small>内積で再順位付け</small></div></div><div class="big-number"><strong>130M</strong><span>標準モデルの規模</span></div></article>
+        <article class="perf-card score-card"><div class="perf-card-head"><span>MOZC CANDIDATES</span><strong>v2.6.0</strong></div><div class="score-ring" style="--score:100"><div><strong>20<small>件</small></strong><span>最大候補数</span></div></div><div class="score-compare"><span>AI停止・失敗時</span><strong>Mozcへ</strong></div><p>候補を新たに生成せず、Mozc候補とN-best文節の順序を調整します。</p></article>
+        <article class="perf-card score-card gpu-card"><div class="perf-card-head"><span>VECTOR CACHE</span><strong>SQLite</strong></div><div class="score-ring" style="--score:100"><div><strong>同梱</strong><span>計算済み候補ベクトル</span></div></div><div class="score-compare"><span>入力内容とAI推論</span><strong>ローカル</strong></div><p>計算済み候補ベクトルをMSIに同梱し、初回からすぐ利用できます。</p></article>
       </div>
-      <div class="benchmark-disclaimer reveal"><div class="disclaimer-mark">i</div><p><strong>性能値は実際の環境・文脈で変わります。</strong> 旧Cross-Encoder版の正答率やモデルサイズを現行Dual-Encoder版の実測として扱っていません。検証結果と方式の詳細はリリースノートをご確認ください。</p><a href="https://github.com/YAMA-TANA/fumiori-ai-ime/blob/main/RELEASE_NOTES_v2.1.1-beta.md">リリースノートを読む →</a></div>
+      <div class="benchmark-disclaimer reveal"><div class="disclaimer-mark">i</div><p><strong>性能値は実際の環境・文脈で変わります。</strong> 旧Cross-Encoder版の正答率やモデルサイズを現行Dual-Encoder版の実測として扱っていません。検証結果と方式の詳細はリリースノートをご確認ください。</p><a href="https://github.com/YAMA-TANA/fumiori-ai-ime/blob/main/RELEASE_NOTES_v2.6.0.md">リリースノートを読む →</a></div>
     </div></section>
     <section class="section domains-section"><div class="shell domains-layout"><div class="section-heading reveal"><span class="kicker">TRAINED FOR CONTEXT</span><h2>「同じ読み、違う意味」を重点的に。</h2><p>同音異義語や異字同訓、IT・医療・法律などの専門的な文脈に対応することを目指しています。文書分野やカスタム指示を設定できます。</p><div class="domain-pills"><span>異字同訓</span><span>IT・推論</span><span>医療</span><span>法律</span><span>ビジネス</span><span>学術</span></div></div><div class="examples-panel reveal"><div class="example-row"><span class="example-reading">あう</span><div><b>事故に遭う</b><span>旧友と会う</span><span>計算が合う</span></div></div><div class="example-row"><span class="example-reading">おかす</span><div><b>法を犯す</b><span>危険を冒す</span><span>聖域を侵す</span></div></div><div class="example-row"><span class="example-reading">しめる</span><div><b>過半数を占める</b><span>ネクタイを締める</span><span>ドアを閉める</span></div></div><div class="example-row"><span class="example-reading">すいろん</span><div><b>GPU推論</b><span>バッチ推論</span><span>エッジ推論</span></div></div></div></div></section>
     <section class="section architecture-section" id="design"><div class="shell"><div class="section-heading centered reveal"><span class="kicker">BUILT AS AN IME</span><h2>デモではなく、Windowsで毎日使うための設計。</h2><p>候補の速度だけでなく、ローカル処理、起動・停止、障害時のMozcへのフォールバックを備えます。</p></div><div class="architecture-grid reveal">
-      <article><div class="arch-number">01</div><h3>文脈と候補を別々に処理</h3><p>Dual-Encoderで両者をベクトル化し、内積で最大10件の候補を比較します。</p><span class="arch-tag">DUAL-ENCODER</span></article>
+      <article><div class="arch-number">01</div><h3>文脈と候補を別々に処理</h3><p>Multi-Slot Dual-Encoderで両者をベクトル化し、内積で最大20件の候補を比較します。</p><span class="arch-tag">DUAL-ENCODER</span></article>
       <article><div class="arch-number">02</div><h3>候補を先読み・再利用</h3><p>入力中の先読みと、固定候補のSQLiteキャッシュを使います。</p><span class="arch-tag">PREFETCH / CACHE</span></article>
       <article><div class="arch-number">03</div><h3>AIは初期ON・切替可能</h3><p>通知領域からAIをOFFにでき、CPU/GPU設定も変更できます。</p><span class="arch-tag">LOCAL / OPTIONAL</span></article>
       <article><div class="arch-number">04</div><h3>失敗してもMozcへ</h3><p>AIランカーが停止・失敗してもMozcの候補順を利用します。</p><span class="arch-tag">FAILSAFE</span></article>
     </div></div></section>
     <section class="section privacy-section" id="privacy"><div class="shell privacy-card reveal"><div class="privacy-visual" aria-hidden="true"><div class="privacy-orbit orbit-a"></div><div class="privacy-orbit orbit-b"></div><div class="privacy-core"><span>LOCAL</span><strong>AI</strong><small>on your PC</small></div></div><div class="privacy-copy"><span class="kicker">LOCAL BY DESIGN</span><h2>入力した文章を、変換のために外へ送らない。</h2><p>前後文脈もAI推論もPC上で処理します。外部AI APIへの送信はありません。テレメトリも実装していません。GitHubから配布物を取得する際の通信は別です。</p><ul class="check-list"><li>入力文・前後文脈をローカル処理</li><li>AI推論に外部APIキーは不要</li><li>AIを通知領域からOFFにできる</li></ul><div class="inline-links"><a href="https://github.com/YAMA-TANA/fumiori-ai-ime/blob/main/PRIVACY.md">プライバシーポリシー →</a><a href="https://github.com/YAMA-TANA/fumiori-ai-ime/blob/main/MODEL_CARD.md">モデルカード →</a></div></div></div></section>
     <section class="section install-section" id="start"><div class="shell install-layout">
-      <div class="section-heading reveal"><span class="kicker">GET STARTED · v2.1.1-beta</span><h2>モデル同梱のMSIで、<br>新しいPCにもインストール。</h2><p>Windows 10/11 x64向けの<strong>未署名ベータ版</strong>です。管理者権限と空き容量約3GBが必要です。フルMSIにはAIモデルが同梱され、旧バージョンのMSIや更新ZIPを別途ダウンロードする必要はありません。</p><a class="button button-primary" href="https://github.com/YAMA-TANA/fumiori-ai-ime/releases/download/v2.1.1-beta/Yamatana-AI-IME-MOZC-Ver-2.1.1-beta-x64.msi">フルMSI（Windows x64）をダウンロード →</a><p><small><a href="https://github.com/YAMA-TANA/fumiori-ai-ime/releases/download/v2.1.1-beta/SHA256SUMS.txt">SHA256SUMS.txt</a>でファイルを検証してください。配布ファイル名の「Yamatana」は旧内部名です。<a href="https://github.com/YAMA-TANA/fumiori-ai-ime/releases/tag/v2.1.1-beta">既存インストール向け差分ZIP・旧セットアップZIPはこちら</a>（差分ZIP単体では新規インストール不可）。</small></p></div>
-      <ol class="install-steps reveal"><li><span>01</span><div><strong>フルMSIをダウンロード</strong><p>GitHub Releaseの <code>Yamatana-AI-IME-MOZC-Ver-2.1.1-beta-x64.msi</code> を取得します。</p></div></li><li><span>02</span><div><strong>SHA-256を確認して実行</strong><p>公開ハッシュと照合し、配布元を信頼できる場合に実行します。未署名のためWindowsの警告が出る場合があります。</p></div></li><li><span>03</span><div><strong>サインアウトまたは再起動</strong><p>インストール後にWindowsへ再サインインし、<code>Win + Space</code>でFumiori AI IMEを選びます。</p></div></li></ol>
+      <div class="section-heading reveal"><span class="kicker">GET STARTED · v2.6.0</span><h2>モデル同梱のMSIで、<br>新しいPCにもインストール。</h2><p>Windows 10/11 x64向けの<strong>未署名ビルド</strong>です。管理者権限と空き容量約3GBが必要です。フルMSIにはAIモデルと計算済み候補ベクトルが同梱され、追加ダウンロードなしで利用できます。</p><a class="button button-primary" href="https://github.com/YAMA-TANA/fumiori-ai-ime/releases/download/v2.6.0/Yamatana-AI-IME-MOZC-Ver-2.6.0-x64.msi">フルMSI（Windows x64）をダウンロード →</a><p><small><a href="https://github.com/YAMA-TANA/fumiori-ai-ime/releases/download/v2.6.0/SHA256SUMS.txt">SHA256SUMS.txt</a>でファイルを検証してください。配布ファイル名の「Yamatana」は旧内部名です。既存環境からのアップグレード用バッチや詳細手順は<a href="https://github.com/YAMA-TANA/fumiori-ai-ime/releases/tag/v2.6.0">リリースページ</a>をご覧ください。</small></p></div>
+      <ol class="install-steps reveal"><li><span>01</span><div><strong>フルMSIをダウンロード</strong><p>GitHub Releaseの <code>Yamatana-AI-IME-MOZC-Ver-2.6.0-x64.msi</code> を取得します。</p></div></li><li><span>02</span><div><strong>SHA-256を確認して実行</strong><p>公開ハッシュと照合し、配布元を信頼できる場合に実行します。未署名のためWindowsの警告が出る場合があります。</p></div></li><li><span>03</span><div><strong>サインアウトまたは再起動</strong><p>インストール後にWindowsへ再サインインし、<code>Win + Space</code>でFumiori AI IMEを選びます。</p></div></li></ol>
     </div></section>
-    <section class="cta-section"><div class="shell cta-card reveal"><div><span class="kicker">PUBLIC BETA</span><h2>IMEは、使ってみないと分からない。</h2><p>普段の文章で試して、変換がおかしかったらその例を教えてください。個人情報や機密の文章は公開Issueに含めないでください。</p></div><div class="cta-actions"><a class="button button-dark" href="https://github.com/YAMA-TANA/fumiori-ai-ime/releases/download/v2.1.1-beta/Yamatana-AI-IME-MOZC-Ver-2.1.1-beta-x64.msi">フルMSIをダウンロード →</a><a class="button button-ghost" href="https://github.com/YAMA-TANA/fumiori-ai-ime/issues">変換例・不具合を報告</a></div></div></section>
+    <section class="cta-section"><div class="shell cta-card reveal"><div><span class="kicker">FUMIORI v2.6.0</span><h2>IMEは、使ってみないと分からない。</h2><p>普段の文章で試して、変換がおかしかったらその例を教えてください。個人情報や機密の文章は公開Issueに含めないでください。</p></div><div class="cta-actions"><a class="button button-dark" href="https://github.com/YAMA-TANA/fumiori-ai-ime/releases/download/v2.6.0/Yamatana-AI-IME-MOZC-Ver-2.6.0-x64.msi">フルMSIをダウンロード →</a><a class="button button-ghost" href="https://github.com/YAMA-TANA/fumiori-ai-ime/issues">変換例・不具合を報告</a></div></div></section>
   </main>
   <footer class="site-footer"><div class="shell footer-grid"><div><strong>Fumiori AI IME</strong><p>Mozc-based local AI Japanese IME for Windows.</p></div><div class="footer-links"><a href="https://github.com/YAMA-TANA/fumiori-ai-ime">GitHub</a><a href="https://github.com/YAMA-TANA/fumiori-ai-ime/releases">Releases</a><a href="https://github.com/YAMA-TANA/fumiori-ai-ime/blob/main/LICENSE">License</a><a href="https://github.com/YAMA-TANA/fumiori-ai-ime/blob/main/PRIVACY.md">Privacy</a></div><p class="footer-note">Fumiori独自部分はApache License 2.0。Mozc、Ruri、その他の同梱ライブラリには各上流ライセンスが適用されます。現在のベータ版は未署名です。</p></div></footer>
 </body>

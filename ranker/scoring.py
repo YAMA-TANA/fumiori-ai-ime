@@ -418,6 +418,63 @@ def should_protect_hiragana_mozc_top(
     return False
 
 
+_STRICT_NUMERIC_UNITS = (
+    "パーセント", "％", "%", "年度", "万円", "億円", "兆円", "千円",
+    "キロ", "メートル", "センチ", "ミリ", "グラム", "リットル", "トン",
+    "GB", "MB", "KB", "TB", "ms", "px", "Hz", "fps", "bps",
+)
+_DIGIT_PREFIX_RE = re.compile(r"^(?:第)?([0-9０-９,，.．]+)(.+)$")
+
+
+def should_protect_numeric_mozc_top(
+    winner_text: str,
+    mozc_top_text: str,
+    reading: str = "",
+) -> bool:
+    """Protect numeric/date/percentage/unit expressions at Mozc rank 1 from
+    being corrupted into non-numeric homophones (e.g. ``5パーセント`` -> ``後パーセント``,
+    ``2026年度`` -> ``二千二十六年度`` is fine, ``5%`` -> ``後%`` is blocked).
+
+    Allows legitimate kanji-numeral <-> Arabic-numeral switches (``15日`` <-> ``十五日``)
+    and homophones without matching unit suffixes (``三時`` vs ``惨事``).
+    """
+    if not winner_text or not mozc_top_text or winner_text == mozc_top_text:
+        return False
+    base = unicodedata.normalize("NFKC", str(mozc_top_text)).strip()
+    win = unicodedata.normalize("NFKC", str(winner_text)).strip()
+    if not base or not win:
+        return False
+
+    # Case 1: Mozc top has Arabic digits + unit/counter suffix (e.g. 5パーセント, 15日, 第5位)
+    # and the winner keeps the EXACT same suffix while corrupting the digits into non-numeric text
+    # (e.g. 5パーセント -> 後パーセント, 15日 -> 銃五日).
+    match = _DIGIT_PREFIX_RE.match(base)
+    if match:
+        suffix = match.group(2)
+        if any(suffix.startswith(u) for u in _STRICT_NUMERIC_UNITS) or suffix in _NUMERIC_COUNTER_SUFFIXES:
+            # Allow switching between Arabic and Kanji numerals with the same suffix.
+            if win.endswith(suffix):
+                win_prefix = win[: len(win) - len(suffix)]
+                if win_prefix.startswith("第"):
+                    win_prefix = win_prefix[1:]
+                if not win_prefix or not all(
+                    ch in _NUMERIC_SURFACE_CHARS or ch in ",." for ch in win_prefix
+                ):
+                    return True
+            elif any(suffix.startswith(u) for u in _STRICT_NUMERIC_UNITS):
+                # Strict unit suffix (パーセント/年度/万円/GB/ms...) at Mozc #1 should never
+                # lose its numeric value completely.
+                if not any(ch in _NUMERIC_SURFACE_CHARS for ch in win):
+                    return True
+
+    # Case 2: Mozc top is a pure Arabic number or decimal/date (e.g. 2026, 3.14, 12/7)
+    # and winner replaces it with hiragana echo.
+    if re.fullmatch(r"[0-9][0-9,./:\-]*", base) and _HIRAGANA_RE.fullmatch(win):
+        return True
+
+    return False
+
+
 def reading_identity_penalty(
     candidate_text: str, reading: str, alternatives: list[str]
 ) -> float:

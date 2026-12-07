@@ -690,7 +690,7 @@ TEST(AiRewriterTest, RankerWinnerMovesToCandidateZero) {
             0);
 }
 
-TEST(AiRewriterTest, SendsAtMostTenDistinctSurfacesToRanker) {
+TEST(AiRewriterTest, SendsAtMostTwentyDistinctSurfacesToRanker) {
   const std::wstring pipe_name =
       L"\\\\.\\pipe\\yamatana_ai_rewriter_candidate_limit_test";
   FakeRankerServer server(pipe_name, "c8");
@@ -699,7 +699,7 @@ TEST(AiRewriterTest, SendsAtMostTenDistinctSurfacesToRanker) {
   Segments segments;
   Segment* segment = segments.add_segment();
   segment->set_key("こうほ");
-  for (size_t i = 0; i < 20; ++i) {
+  for (size_t i = 0; i < 25; ++i) {
     segment->add_candidate()->value = "候補" + std::to_string(i);
   }
 
@@ -713,7 +713,7 @@ TEST(AiRewriterTest, SendsAtMostTenDistinctSurfacesToRanker) {
   EXPECT_EQ(segments.segment(0).candidate(0).value, "候補8");
   const std::vector<size_t> counts = server.candidate_counts();
   ASSERT_EQ(counts.size(), 1);
-  EXPECT_EQ(counts[0], 10);
+  EXPECT_EQ(counts[0], 20);
 }
 
 TEST(AiRewriterTest, RanksAlternativesWithoutPromotingARejectedWinner) {

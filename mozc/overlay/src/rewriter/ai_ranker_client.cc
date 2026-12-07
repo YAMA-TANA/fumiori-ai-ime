@@ -24,7 +24,7 @@ constexpr size_t kMaxResponseBytes = 262144;
 constexpr size_t kMaxRequestBytes = 2097152;
 constexpr size_t kMaxCandidates = 512;
 constexpr size_t kMaxSegments = 24;
-constexpr size_t kMaxCandidatesPerSegment = 10;
+constexpr size_t kMaxCandidatesPerSegment = 20;
 
 bool EscapeJson(const std::string& value, std::string* out) {
   if (out == nullptr) return false;
@@ -449,6 +449,8 @@ bool BuildBatchPayload(
         json << ",\"surface\":\"" << escaped << '"';
       }
       if (candidate.typing_correction) json << ",\"typing_correction\":true";
+      if (candidate.cost.has_value()) json << ",\"cost\":" << *candidate.cost;
+      if (candidate.wcost.has_value()) json << ",\"wcost\":" << *candidate.wcost;
       json << '}';
     }
     json << "]}";
@@ -619,6 +621,78 @@ bool Client::PrefetchBatch(const std::vector<BatchSegmentInput>& segments,
          PrefetchCandidateBatch(segments, timeout_ms);
 }
 
+bool Client::RankPaths(const std::string& preceding_text,
+                       const std::string& following_text,
+                       const std::vector<PathCandidateInput>& paths,
+                       int timeout_ms, std::string* winner_id) const {
+  if (winner_id == nullptr || paths.size() < 2 || paths.size() > 14) {
+    return false;
+  }
+  static std::atomic<uint64_t> counter{0};
+  const std::string request_id =
+      "paths-" + std::to_string(++counter);
+  std::string esc_prec, esc_foll;
+  if (!EscapeJson(preceding_text, &esc_prec) ||
+      !EscapeJson(following_text, &esc_foll)) {
+    return false;
+  }
+  std::set<std::string> allowed;
+  std::ostringstream out;
+  out << "{\"command\":\"rank_paths\",\"request_id\":\"" << request_id
+      << "\",\"preceding_text\":\"" << esc_prec
+      << "\",\"following_text\":\"" << esc_foll << "\",\"paths\":[";
+  for (size_t i = 0; i < paths.size(); ++i) {
+    const auto& p = paths[i];
+    if (!SafeId(p.id) || p.segments.empty() || p.segments.size() > kMaxSegments) {
+      return false;
+    }
+    if (!allowed.insert(p.id).second) return false;
+    if (i > 0) out << ",";
+    out << "{\"id\":\"" << p.id << "\",\"cost\":" << p.cost << ",\"segments\":[";
+    for (size_t j = 0; j < p.segments.size(); ++j) {
+      std::string er, es;
+      if (!EscapeJson(p.segments[j].reading, &er) ||
+          !EscapeJson(p.segments[j].surface, &es)) {
+        return false;
+      }
+      if (j > 0) out << ",";
+      out << "{\"read\":\"" << er << "\",\"text\":\"" << es << "\"";
+      if (!p.segments[j].candidates.empty()) {
+        out << ",\"cands\":[";
+        for (size_t k = 0; k < p.segments[j].candidates.size() && k < 4; ++k) {
+          std::string ec;
+          if (!EscapeJson(p.segments[j].candidates[k], &ec)) return false;
+          if (k > 0) out << ",";
+          out << "\"" << ec << "\"";
+        }
+        out << "]";
+      }
+      out << "}";
+    }
+    out << "]}";
+  }
+  out << "]}\n";
+  const std::string payload = out.str();
+  if (payload.size() > kMaxRequestBytes) return false;
+
+  const int budget = timeout_ms > 0 ? timeout_ms : 60;
+  std::string response;
+  if (!ExchangePayload(pipe_name_, payload, budget, &response)) {
+    return false;
+  }
+  if (response.empty() || response.back() != '\n') return false;
+  const std::string needle = "\"winner_id\":\"";
+  const size_t pos = response.find(needle);
+  if (pos == std::string::npos) return false;
+  const size_t start = pos + needle.size();
+  const size_t end = response.find('"', start);
+  if (end == std::string::npos) return false;
+  const std::string parsed = response.substr(start, end - start);
+  if (!allowed.count(parsed)) return false;
+  *winner_id = parsed;
+  return true;
+}
+
 }  // namespace ai_ranker
 }  // namespace mozc
 
@@ -659,6 +733,11 @@ bool Client::PrefetchCandidateBatch(const std::vector<BatchSegmentInput>&,
   return false;
 }
 bool Client::PrefetchBatch(const std::vector<BatchSegmentInput>&, int) const {
+  return false;
+}
+bool Client::RankPaths(const std::string&, const std::string&,
+                       const std::vector<PathCandidateInput>&, int,
+                       std::string*) const {
   return false;
 }
 }  // namespace ai_ranker

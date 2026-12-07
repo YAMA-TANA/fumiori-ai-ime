@@ -20,6 +20,8 @@ struct CandidateInput {
   int original_rank = 0;
   std::string surface = {};
   bool typing_correction = false;
+  std::optional<int> cost = std::nullopt;
+  std::optional<int> wcost = std::nullopt;
   bool operator==(const CandidateInput&) const = default;
 };
 
@@ -48,6 +50,18 @@ struct BatchSegmentResult {
   double confidence = 0.0;
   std::optional<int> score_gap;
   std::vector<std::string> candidate_order;
+};
+
+struct PathSegmentInput {
+  std::string reading;
+  std::string surface;
+  std::vector<std::string> candidates = {};
+};
+
+struct PathCandidateInput {
+  std::string id;
+  int cost = 0;
+  std::vector<PathSegmentInput> segments;
 };
 
 class Client {
@@ -100,6 +114,13 @@ class Client {
   // always uses the split methods above.
   bool PrefetchBatch(const std::vector<BatchSegmentInput>& segments,
                      int timeout_ms) const;
+
+  // Scores competing Mozc segmentation paths (path 0 = Mozc 1-best) and
+  // returns the winning path id when path 0 exhibits a broken segmentation.
+  bool RankPaths(const std::string& preceding_text,
+                 const std::string& following_text,
+                 const std::vector<PathCandidateInput>& paths, int timeout_ms,
+                 std::string* winner_id) const;
 
  private:
   std::wstring pipe_name_;

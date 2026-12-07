@@ -450,6 +450,13 @@ class ResponseCache:
             ],
         }
 
+    def rank_paths(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        if hasattr(self._delegate, "rank_paths"):
+            return self._delegate.rank_paths(request)
+        paths = request.get("paths") or []
+        first_id = str(paths[0]["id"]) if paths else "p0"
+        return {"request_id": str(request.get("request_id", "paths")), "ok": True, "winner_id": first_id}
+
 
 def summarize_batch_reorder(
     request: Dict[str, Any], response: Dict[str, Any]
@@ -507,6 +514,14 @@ def process_line(line: bytes, ranker: Any) -> Optional[bytes]:
             if cmd == "stats":
                 stats = ranker.cache_stats() if hasattr(ranker, "cache_stats") else {}
                 payload = {"request_id": req_id, "ok": True, "stats": stats}
+                return (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            if cmd == "rank_paths":
+                if hasattr(ranker, "rank_paths"):
+                    payload = ranker.rank_paths(request)
+                else:
+                    paths = request.get("paths") or []
+                    first_id = str(paths[0]["id"]) if paths else "p0"
+                    payload = {"request_id": req_id, "ok": True, "winner_id": first_id}
                 return (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
             raise ProtocolError(f"unknown control command: {cmd}")
         if isinstance(request, dict) and "segments" in request:
@@ -766,7 +781,8 @@ def _windows_pipe_server(pipe_name: str, ranker: Any, show_ui: bool = True,
 
                 if runtime_status is not None:
                     p50, p95 = runtime_status.record_latency(latency_ms)
-                    is_ime = request_id.startswith("mozc-") and is_explicit
+                    is_mozc_id = request_id.startswith("mozc-") or request_id.startswith("focus-mozc-")
+                    is_ime = is_mozc_id and trigger in {"explicit", "realtime"}
                     updates: Dict[str, Any] = dict(
                         requests=int(runtime_status.data["requests"]) + 1,
                         ime_requests=(
@@ -779,9 +795,9 @@ def _windows_pipe_server(pipe_name: str, ranker: Any, show_ui: bool = True,
                         ipc_p50_ms=p50,
                         ipc_p95_ms=p95,
                         last_source=(
-                            "mozc" if is_ime else
+                            "mozc" if (is_mozc_id and is_explicit) else
                             "realtime" if trigger == "realtime" else
-                            "prefetch" if request_id.startswith("mozc-") else
+                            "prefetch" if is_mozc_id else
                             "control" if isinstance(observed, dict) and "command" in observed else
                             "probe"
                         ),
@@ -822,11 +838,12 @@ def _windows_pipe_server(pipe_name: str, ranker: Any, show_ui: bool = True,
                                 ),
                                 last_segment_count=len(observed["segments"]),
                             )
-                            LOG.info(
-                                "IME batch reorder changed_segments=%s promoted_segments=%s segments=%s",
-                                changed_count, promoted_count,
-                                len(observed["segments"]),
-                            )
+                            if is_explicit:
+                                LOG.info(
+                                    "IME batch reorder changed_segments=%s promoted_segments=%s segments=%s",
+                                    changed_count, promoted_count,
+                                    len(observed["segments"]),
+                                )
                         else:
                             changed, promoted_from = summarize_reorder(observed, response)
                             updates.update(
