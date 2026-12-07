@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import threading
 import tkinter as tk
@@ -106,6 +107,8 @@ class SettingsWindow:
             value=self.original["user_correction_priority"]
         )
         self.modeless_halfwidth = tk.BooleanVar(value=self.original["modeless_halfwidth"])
+        self.auto_english_phrase = tk.BooleanVar(value=self.original["auto_english_phrase"])
+        self.typo_correction = tk.BooleanVar(value=self.original["typo_correction"])
         self.seamless_english = tk.BooleanVar(value=self.original["seamless_english"])
         self.halfwidth_punctuation = tk.BooleanVar(value=self.original["halfwidth_punctuation"])
         self.context_enabled = tk.BooleanVar(value=self.original["context_enabled"])
@@ -272,6 +275,16 @@ class SettingsWindow:
             modeless_card,
             text="ひらがな入力のまま英単語・URL・コード・Shift英字をシームレスに半角変換する",
             variable=self.seamless_english, style="Yamatana.TCheckbutton",
+        ).pack(anchor=tk.W)
+        ttk.Checkbutton(
+            modeless_card,
+            text="ひらがな入力のままスペースで区切った英語フレーズを入力する",
+            variable=self.auto_english_phrase, style="Yamatana.TCheckbutton",
+        ).pack(anchor=tk.W)
+        ttk.Checkbutton(
+            modeless_card,
+            text="ローマ字と英語の入力ミスを補正する",
+            variable=self.typo_correction, style="Yamatana.TCheckbutton",
         ).pack(anchor=tk.W)
         ttk.Checkbutton(
             modeless_card,
@@ -976,6 +989,15 @@ class SettingsWindow:
         ).pack(fill=tk.X, pady=(4, 8))
         self._button(perf, "最新状態に更新", self._refresh_diagnostics, False).pack(anchor=tk.W)
 
+        if sys.platform == "win32":
+            strip = self._card(
+                body, "入力補助バー",
+                "サンプルの入力補助バーをマウスポインターの近くに5秒間表示します。",
+            )
+            self._button(strip, "入力補助バーをテスト表示", self._preview_input_strip, False).pack(
+                anchor=tk.W
+            )
+
         card = self._card(
             body, "収集しない設計",
             "入力内容、前後の文脈、変換候補、利用統計、端末情報を外部へ送信・収集しません。ネット接続なしでもAI変換できます。",
@@ -992,6 +1014,33 @@ class SettingsWindow:
             anchor=tk.W, pady=(8, 0)
         )
         self._refresh_diagnostics()
+
+    def _preview_input_strip(self) -> None:
+        renderer = ROOT.parent / "mozc_renderer.exe"
+        if not getattr(sys, "frozen", False):
+            outputs = ROOT / "build" / "mozc-src" / "src" / "bazel-out"
+            renderer = max(
+                outputs.glob("*/bin/renderer/win32/win32_renderer_main.exe"),
+                key=lambda path: path.stat().st_mtime_ns,
+                default=renderer,
+            )
+        try:
+            preview = subprocess.Popen([str(renderer), "--fumiori-input-strip-preview"])
+        except OSError:
+            self.status_text.set("入力補助バーの描画プログラムを起動できませんでした。")
+            return
+
+        def check_preview() -> None:
+            result = preview.poll()
+            if result is None:
+                self.root.after(250, check_preview)
+            elif result == 0:
+                self.status_text.set("入力補助バーのテスト表示が終了しました。")
+            else:
+                self.status_text.set("入力補助バーを表示できませんでした。")
+
+        self.status_text.set("入力補助バーのテスト表示を実行中です。")
+        self.root.after(250, check_preview)
 
     def _refresh_diagnostics(self) -> None:
         status_path = product_data_dir() / "ai_ime_status.json"
@@ -1016,13 +1065,17 @@ class SettingsWindow:
         ml = cs.get("modeless_hits", 0)
         ud = cs.get("user_dict_hits", 0)
         uc = cs.get("user_corrections_count", 0)
+        arch = cs.get("model_architecture", "v1")
+        english = cs.get("english_auto_hits", 0)
+        corrections = cs.get("typo_correction_hits", 0)
         p50_str = f"{p50:.3f} ms" if isinstance(p50, (int, float)) else "計測待ち"
         p95_str = f"{p95:.3f} ms" if isinstance(p95, (int, float)) else "計測待ち"
         self.diag_metrics_var.set(
             f"状態: {state.upper()}  |  総リクエスト: {reqs} (明示変換: {ime_reqs})\n"
             f"IPC 応答速度: p50 = {p50_str}  /  p95 = {p95_str}\n"
             f"候補キャッシュ: ヒット率 {hit_rate:.1f}%  (RAM常駐: {ram_words:,}語)\n"
-            f"安全・拡張発動: カタカナ防止 {kb}回 | カスタム指示 {cr}回 | モードレス英数 {ml}回 | 辞書 {ud}回 | 訂正学習 {uc}件"
+            f"安全・拡張発動: カタカナ防止 {kb}回 | カスタム指示 {cr}回 | モードレス英数 {ml}回 | 辞書 {ud}回 | 訂正学習 {uc}件\n"
+            f"モデル: {arch} | AIの英語継続判定: {english}回 | AIの誤字補正: {corrections}回"
         )
 
     def _button(self, parent: tk.Widget, label: str, command: Any, primary: bool) -> tk.Button:
@@ -1067,6 +1120,9 @@ class SettingsWindow:
             "katakana_guard": self.katakana_guard.get(),
             "user_correction_priority": self.user_correction_priority.get(),
             "modeless_halfwidth": self.modeless_halfwidth.get(),
+            "auto_english_phrase": self.auto_english_phrase.get(),
+            "typo_correction": self.typo_correction.get(),
+            "typo_auto_commit_live": self.original["typo_auto_commit_live"],
             "seamless_english": self.seamless_english.get(),
             "halfwidth_punctuation": self.halfwidth_punctuation.get(),
             "context_enabled": self.context_enabled.get(),
@@ -1104,6 +1160,8 @@ class SettingsWindow:
         self.katakana_guard.set(defaults["katakana_guard"])
         self.user_correction_priority.set(defaults["user_correction_priority"])
         self.modeless_halfwidth.set(defaults["modeless_halfwidth"])
+        self.auto_english_phrase.set(defaults["auto_english_phrase"])
+        self.typo_correction.set(defaults["typo_correction"])
         self.seamless_english.set(defaults["seamless_english"])
         self.halfwidth_punctuation.set(defaults["halfwidth_punctuation"])
         self.context_enabled.set(defaults["context_enabled"])

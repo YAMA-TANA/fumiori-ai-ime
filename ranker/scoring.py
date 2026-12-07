@@ -418,6 +418,63 @@ def should_protect_hiragana_mozc_top(
     return False
 
 
+_STRICT_NUMERIC_UNITS = (
+    "パーセント", "％", "%", "年度", "万円", "億円", "兆円", "千円",
+    "キロ", "メートル", "センチ", "ミリ", "グラム", "リットル", "トン",
+    "GB", "MB", "KB", "TB", "ms", "px", "Hz", "fps", "bps",
+)
+_DIGIT_PREFIX_RE = re.compile(r"^(?:第)?([0-9０-９,，.．]+)(.+)$")
+
+
+def should_protect_numeric_mozc_top(
+    winner_text: str,
+    mozc_top_text: str,
+    reading: str = "",
+) -> bool:
+    """Protect numeric/date/percentage/unit expressions at Mozc rank 1 from
+    being corrupted into non-numeric homophones (e.g. ``5パーセント`` -> ``後パーセント``,
+    ``2026年度`` -> ``二千二十六年度`` is fine, ``5%`` -> ``後%`` is blocked).
+
+    Allows legitimate kanji-numeral <-> Arabic-numeral switches (``15日`` <-> ``十五日``)
+    and homophones without matching unit suffixes (``三時`` vs ``惨事``).
+    """
+    if not winner_text or not mozc_top_text or winner_text == mozc_top_text:
+        return False
+    base = unicodedata.normalize("NFKC", str(mozc_top_text)).strip()
+    win = unicodedata.normalize("NFKC", str(winner_text)).strip()
+    if not base or not win:
+        return False
+
+    # Case 1: Mozc top has Arabic digits + unit/counter suffix (e.g. 5パーセント, 15日, 第5位)
+    # and the winner keeps the EXACT same suffix while corrupting the digits into non-numeric text
+    # (e.g. 5パーセント -> 後パーセント, 15日 -> 銃五日).
+    match = _DIGIT_PREFIX_RE.match(base)
+    if match:
+        suffix = match.group(2)
+        if any(suffix.startswith(u) for u in _STRICT_NUMERIC_UNITS) or suffix in _NUMERIC_COUNTER_SUFFIXES:
+            # Allow switching between Arabic and Kanji numerals with the same suffix.
+            if win.endswith(suffix):
+                win_prefix = win[: len(win) - len(suffix)]
+                if win_prefix.startswith("第"):
+                    win_prefix = win_prefix[1:]
+                if not win_prefix or not all(
+                    ch in _NUMERIC_SURFACE_CHARS or ch in ",." for ch in win_prefix
+                ):
+                    return True
+            elif any(suffix.startswith(u) for u in _STRICT_NUMERIC_UNITS):
+                # Strict unit suffix (パーセント/年度/万円/GB/ms...) at Mozc #1 should never
+                # lose its numeric value completely.
+                if not any(ch in _NUMERIC_SURFACE_CHARS for ch in win):
+                    return True
+
+    # Case 2: Mozc top is a pure Arabic number or decimal/date (e.g. 2026, 3.14, 12/7)
+    # and winner replaces it with hiragana echo.
+    if re.fullmatch(r"[0-9][0-9,./:\-]*", base) and _HIRAGANA_RE.fullmatch(win):
+        return True
+
+    return False
+
+
 def reading_identity_penalty(
     candidate_text: str, reading: str, alternatives: list[str]
 ) -> float:
@@ -482,6 +539,39 @@ def reading_identity_penalty(
     if not has_better_surface:
         return 0.0
     return READING_IDENTITY_PENALTY
+
+
+def multislot_collocation_bonus(prefix: str, suffix: str, text: str) -> float:
+    """Adjust model scores for a small set of local noun and verb collocations."""
+    right_frames = (
+        ("飴を", ("なめ", "舐め")),
+        ("鼻を", ("かん", "噛ん", "かむ", "擤")),
+        ("花を", ("摘", "つむ", "つん")),
+        ("橋を", ("渡", "わた")),
+        ("箸で", ("食べ", "たべ", "つま", "掴", "つか")),
+    )
+    left_frames = (
+        (("講義に", "授業に", "決定に", "判決に", "処分に", "措置に"), "抗議"),
+        (("飴を", "キャンディーを"), "なめ"),
+        (("鼻を",), "かん"),
+        (("陰謀を", "反乱を", "謀反を"), "謀"),
+        (("体重を", "重量を", "分量を", "重さを"), "量"),
+        (("距離を", "長さを", "幅を", "高さを"), "測"),
+        (("時間を", "時刻を", "タイムを"), "計"),
+    )
+    if text == "昨日" and (not prefix or prefix.endswith(("。", "！", "？", "\n"))) and (
+        suffix.startswith(("、", "，")) and suffix.endswith(("た", "ます", "です"))
+    ):
+        return 0.60
+    for noun, verbs in right_frames:
+        if noun in text and (text.split(noun, 1)[1] + suffix).startswith(verbs):
+            return 0.60
+    for nouns, verb in left_frames:
+        if (text.startswith(verb) and prefix.endswith(nouns)) or any(
+            noun + verb in text for noun in nouns
+        ):
+            return 0.60
+    return 0.0
 
 
 def contextual_candidate_bonus(
@@ -924,17 +1014,44 @@ _SEAMLESS_ENGLISH_CONTEXTUAL = {
     "ai", "ui", "app", "dev", "run", "fix", "log", "test", "code", "data",
     "make", "take", "open", "save", "push", "pull", "init", "echo", "curl",
     "grep", "diff", "ping", "port", "host", "path", "file", "dir", "env",
+    "hana", "koi", "sake", "sora", "yuki",
 }
 
-_SEAMLESS_TECH_CONTEXT_MARKERS = (
-    "ローカル", "モデル", "開発", "画面", "設計", "コード", "ビルド", "コマンド",
-    "アプリ", "クラウド", "サーバー", "サーバ", "関数", "型", "エラー", "デプロイ",
-    "ブラウザ", "テスト", "環境", "設定", "実行", "起動", "生成", "推論", "学習",
-    "プロンプト", "チャット", "エンジニア", "プロジェクト", "リポジトリ", "パイプ",
-    "ソフト", "ツール", "システム", "ネットワーク", "データベース", "フロント",
-    "バックエンド", "デザイン", "UI", "UX", "AI", "API", "GPU", "CPU", "Git",
-    "PR", "IME", "OS", "PC", "Python", "Docker", "Windows", "Mac", "Linux",
-)
+_ENGLISH_COMPOUND_HEADS = {
+    "ai": ("モデル", "エージェント", "アシスタント", "チャット", "研究", "開発", "生成", "搭載", "導入"),
+    "ui": ("デザイン", "コンポーネント", "設計"),
+}
+_ENGLISH_COMPOUND_PREFIXES = {
+    "ai": ("生成", "対話型", "人間ではなく", "人間の代わりに"),
+    "ui": ("新しい画面の",),
+    "make": ("コマンドの", "ビルドの"),
+}
+
+_ENGLISH_LETTER_READINGS = {
+    "ai": ("えーあい", "エーアイ"),
+    "ui": ("ゆーあい", "ユーアイ"),
+}
+
+
+def is_ambiguous_english(text: str, reading: str = "") -> bool:
+    word = unicodedata.normalize("NFKC", text).lower()
+    return (word in _SEAMLESS_ENGLISH_CONTEXTUAL
+            and reading not in _ENGLISH_LETTER_READINGS.get(word, ()))
+
+
+def contextual_english_evidence(text: str, prefix: str, suffix: str) -> float:
+    """Use the words bound to this token, not a topic word elsewhere in the sentence."""
+    word = unicodedata.normalize("NFKC", text).lower()
+    left = prefix.rstrip()
+    right = suffix.lstrip()
+    if word == "ai" and (left.endswith(("家族への", "人間の", "母の", "父の")) or
+                         right.startswith(("さん", "ちゃん", "くん"))):
+        return -1.0
+    if left.endswith(_ENGLISH_COMPOUND_PREFIXES.get(word, ())):
+        return 1.0
+    if right.startswith(_ENGLISH_COMPOUND_HEADS.get(word, ())):
+        return 1.0
+    return 0.0
 
 
 def is_fullwidth_ascii_or_digits(text: str) -> bool:
@@ -1007,9 +1124,7 @@ def seamless_english_adjustment(
     """Promote half-width ASCII words/URLs/code seamlessly in Japanese mode.
 
     - Unambiguous code/URL/file/email/version/IT identifiers win immediately.
-    - Contextual English words (``ai``, ``ui``, ``make``, ``test``) win when
-      surrounding text carries technical/English cues, while preserving
-      Japanese homographs (``愛``, ``負け``, ``花``) in ordinary prose.
+    - Ambiguous words are scored alongside the Japanese alternatives.
     """
     if not seamless_english or not candidate_text:
         return 0.0
@@ -1027,11 +1142,10 @@ def seamless_english_adjustment(
         # Prefer standard casing (UPPER for short acronyms like API/GPU, Title/exact otherwise)
         return 1.9
 
-    # 3. Context-sensitive short English tokens (e.g. AI vs 愛, UI vs 友愛)
-    if lower in _SEAMLESS_ENGLISH_CONTEXTUAL:
-        ctx = f"{prefix} {suffix}"
-        if any(marker in ctx for marker in _SEAMLESS_TECH_CONTEXT_MARKERS):
-            return 1.65
+    if reading in _ENGLISH_LETTER_READINGS.get(lower, ()):
+        return 1.9
+
+    if is_ambiguous_english(text):
         return 0.0
 
     # 4. Shift-capitalized English proper nouns (e.g. GitHub, Python, iPhone, React)
@@ -1041,3 +1155,13 @@ def seamless_english_adjustment(
         if any("A" <= ch <= "Z" for ch in str(reading)):
             return 2.4
     return 0.0
+
+
+def english_continuation(raw_ascii: str, preceding_text: str, candidate: str) -> bool:
+    """Recognize an existing ASCII candidate after a committed English run."""
+    return bool(
+        re.fullmatch(r"[A-Za-z]{1,30}", raw_ascii)
+        and (not is_ambiguous_english(raw_ascii) or raw_ascii != raw_ascii.lower())
+        and raw_ascii.casefold() == candidate.casefold()
+        and re.search(r"(?:^|(?<=[^\w]))[A-Za-z]{2,30} $", preceding_text)
+    )

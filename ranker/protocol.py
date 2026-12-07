@@ -13,7 +13,7 @@ from typing import Any, Dict, List
 
 MAX_CANDIDATES = 512
 MAX_SEGMENTS = 24
-MAX_CANDIDATES_PER_SEGMENT = 10
+MAX_CANDIDATES_PER_SEGMENT = 20
 MAX_BATCH_CANDIDATES = MAX_SEGMENTS * MAX_CANDIDATES_PER_SEGMENT
 MAX_TEXT_BYTES = 32_768
 MAX_LINE_BYTES = 2_097_152
@@ -98,7 +98,7 @@ def validate_request(message: Any) -> Dict[str, Any]:
 
 
 def _validate_candidates(
-    candidates: Any, max_candidates: int
+    candidates: Any, max_candidates: int, *, allow_surface: bool = False
 ) -> List[Dict[str, Any]]:
     if not isinstance(candidates, list) or not candidates:
         raise ProtocolError("candidates must be a non-empty array")
@@ -108,8 +108,10 @@ def _validate_candidates(
     seen = set()
     normalized: List[Dict[str, Any]] = []
     for item in candidates:
-        if not isinstance(item, dict) or set(item) != {"id", "text", "rank"}:
-            raise ProtocolError("candidate fields must be exactly id,text,rank")
+        required = {"id", "text", "rank"}
+        allowed = required | ({"surface", "typing_correction", "cost", "wcost"} if allow_surface else {"cost", "wcost"})
+        if not isinstance(item, dict) or not required <= item.keys() <= allowed:
+            raise ProtocolError("candidate fields are missing or unexpected")
         cid = _string(item["id"], "candidate.id", max_bytes=128)
         text = _string(item["text"], "candidate.text", max_bytes=4096)
         rank = item["rank"]
@@ -119,7 +121,20 @@ def _validate_candidates(
                 rank != len(normalized) + 1):
             raise ProtocolError("candidate.rank must be contiguous starting at 1")
         seen.add(cid)
-        normalized.append({"id": cid, "text": text, "rank": rank})
+        candidate = {"id": cid, "text": text, "rank": rank}
+        if "surface" in item:
+            candidate["surface"] = _string(item["surface"], "candidate.surface", max_bytes=4096)
+        if "typing_correction" in item:
+            if not isinstance(item["typing_correction"], bool):
+                raise ProtocolError("candidate.typing_correction must be boolean")
+            candidate["typing_correction"] = item["typing_correction"]
+        for cost_field in ("cost", "wcost"):
+            if cost_field in item:
+                value = item[cost_field]
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise ProtocolError(f"candidate.{cost_field} must be an integer")
+                candidate[cost_field] = value
+        normalized.append(candidate)
     return normalized
 
 
@@ -133,7 +148,7 @@ def validate_batch_request(message: Any) -> Dict[str, Any]:
     if not isinstance(message, dict):
         raise ProtocolError("batch request must be an object")
     required = {"request_id", "inference_trigger", "segments"}
-    if set(message) != required:
+    if not required <= message.keys() <= required | {"composition"}:
         raise ProtocolError("batch request has unexpected or missing fields")
 
     request_id = _string(message["request_id"], "request_id", max_bytes=128)
@@ -161,13 +176,11 @@ def validate_batch_request(message: Any) -> Dict[str, Any]:
     total_candidates = 0
     normalized_segments: List[Dict[str, Any]] = []
     for segment in segments:
-        if not isinstance(segment, dict) or set(segment) != {
+        fields = {
             "id", "preceding_text", "following_text", "read", "candidates"
-        }:
-            raise ProtocolError(
-                "batch segment fields must be exactly id,preceding_text,"
-                "following_text,read,candidates"
-            )
+        }
+        if not isinstance(segment, dict) or not fields <= segment.keys() <= fields | {"raw_ascii"}:
+            raise ProtocolError("batch segment fields are missing or unexpected")
         segment_id = _string(segment["id"], "segment.id", max_bytes=64)
         if not segment_id or segment_id in seen_ids:
             raise ProtocolError("segment ids must be unique and non-empty")
@@ -176,23 +189,53 @@ def validate_batch_request(message: Any) -> Dict[str, Any]:
         following = _string(segment["following_text"], "segment.following_text")
         reading = _string(segment["read"], "segment.read", max_bytes=512)
         candidates = _validate_candidates(
-            segment["candidates"], MAX_CANDIDATES_PER_SEGMENT
+            segment["candidates"], MAX_CANDIDATES_PER_SEGMENT, allow_surface=True
         )
         total_candidates += len(candidates)
         if total_candidates > MAX_BATCH_CANDIDATES:
             raise ProtocolError("too many batch candidates")
-        normalized_segments.append({
+        normalized = {
             "id": segment_id,
             "preceding_text": preceding,
             "following_text": following,
             "read": reading,
             "candidates": candidates,
-        })
-    return {
+        }
+        if "raw_ascii" in segment:
+            raw_ascii = _string(segment["raw_ascii"], "segment.raw_ascii", max_bytes=512)
+            if raw_ascii and not all(" " <= ch <= "~" for ch in raw_ascii):
+                raise ProtocolError("segment.raw_ascii must contain printable ASCII")
+            normalized["raw_ascii"] = raw_ascii
+        normalized_segments.append(normalized)
+    result = {
         "request_id": request_id,
         "inference_trigger": inference_trigger,
         "segments": normalized_segments,
     }
+    if "composition" in message:
+        composition = message["composition"]
+        if not isinstance(composition, dict) or set(composition) != {
+            "preceding_text", "following_text", "readings"
+        }:
+            raise ProtocolError("invalid composition fields")
+        readings = composition["readings"]
+        if not isinstance(readings, list) or not 1 <= len(readings) <= MAX_SEGMENTS:
+            raise ProtocolError("invalid composition readings")
+        readings = [_string(reading, "composition.reading", max_bytes=512) for reading in readings]
+        for segment in normalized_segments:
+            identifier = segment["id"]
+            position = identifier[1:]
+            if not identifier.startswith("s") or not position.isascii() or not position.isdecimal():
+                raise ProtocolError("invalid composition segment identifier")
+            index = int(position)
+            if index >= len(readings) or readings[index] != segment["read"]:
+                raise ProtocolError("segment does not match composition")
+        result["composition"] = {
+            "preceding_text": _string(composition["preceding_text"], "composition.preceding_text"),
+            "following_text": _string(composition["following_text"], "composition.following_text"),
+            "readings": readings,
+        }
+    return result
 
 
 def validate_response(message: Any, request: Dict[str, Any]) -> Dict[str, Any]:
@@ -232,6 +275,9 @@ def validate_response(message: Any, request: Dict[str, Any]) -> Dict[str, Any]:
     return {"request_id": request["request_id"], "candidates": normalized}
 
 
+BATCH_SCORE_GAP_REQUEST_PREFIX = "focus-"
+
+
 def validate_batch_response(
     message: Any, request: Dict[str, Any]
 ) -> Dict[str, Any]:
@@ -253,12 +299,13 @@ def validate_batch_response(
 
     seen = set()
     normalized: List[Dict[str, Any]] = []
+    required = {"id", "winner_id", "confidence"}
+    allow_gap = request["request_id"].startswith(BATCH_SCORE_GAP_REQUEST_PREFIX)
+    allowed = required | ({"score_gap", "candidate_order"} if allow_gap else set())
     for item in items:
-        if not isinstance(item, dict) or set(item) != {
-            "id", "winner_id", "confidence"
-        }:
+        if not isinstance(item, dict) or not required <= item.keys() <= allowed:
             raise ProtocolError(
-                "batch response segment fields must be exactly id,winner_id,confidence"
+                "batch response contains missing or unexpected segment fields"
             )
         segment_id = _string(item["id"], "response.segment.id", max_bytes=64)
         winner_id = _string(item["winner_id"], "response.winner_id", max_bytes=128)
@@ -281,6 +328,21 @@ def validate_batch_response(
             "winner_id": winner_id,
             "confidence": float(confidence),
         })
+        if "score_gap" in item:
+            gap = item["score_gap"]
+            if type(gap) is not int or not 0 <= gap <= 1_000_000_000:
+                raise ProtocolError("batch response score_gap must be a nonnegative integer")
+            normalized[-1]["score_gap"] = gap
+        if "candidate_order" in item:
+            order = item["candidate_order"]
+            if (
+                not isinstance(order, list)
+                or len(order) != len(expected[segment_id])
+                or any(not isinstance(candidate, str) for candidate in order)
+                or set(order) != expected[segment_id]
+            ):
+                raise ProtocolError("batch response candidate_order must rank each input ID")
+            normalized[-1]["candidate_order"] = order
     if seen != set(expected):
         raise ProtocolError("batch response omitted a segment")
     return {"request_id": request["request_id"], "segments": normalized}

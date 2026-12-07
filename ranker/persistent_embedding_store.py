@@ -14,12 +14,34 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
-from typing import Iterable, Mapping, Optional
+from typing import Iterable, Optional
 
 import numpy as np
 
 
 LOG = logging.getLogger("yamatana_ai_ime.embedding_store")
+
+
+def _encode_vector_blob(vector: np.ndarray, *, quantize_int8: bool = False) -> bytes:
+    vec = np.asarray(vector, dtype=np.float32)
+    if not quantize_int8:
+        return vec.astype(np.float16).tobytes()
+    max_abs = float(np.max(np.abs(vec))) if vec.size else 0.0
+    scale = np.float32(max_abs / 127.0 if max_abs > 0.0 else 1.0)
+    q = np.clip(np.rint(vec / float(scale)), -127, 127).astype(np.int8)
+    return scale.tobytes() + q.tobytes()
+
+
+def _decode_vector_blob(blob: bytes, dimension: int) -> Optional[np.ndarray]:
+    n = len(blob)
+    if n == dimension * 2:
+        vec = np.frombuffer(blob, dtype=np.float16)
+        return vec.astype(np.float32, copy=True) if vec.size == dimension else None
+    if n == dimension + 4:
+        scale = float(np.frombuffer(blob, dtype=np.float32, count=1)[0])
+        q = np.frombuffer(blob, dtype=np.int8, offset=4)
+        return (q.astype(np.float32) * scale) if q.size == dimension else None
+    return None
 
 
 class PersistentEmbeddingStore:
@@ -31,6 +53,7 @@ class PersistentEmbeddingStore:
         model_key: str,
         *,
         dimension: int = 384,
+        read_only: bool = False,
     ) -> None:
         self.path = Path(path)
         self.model_key = str(model_key)
@@ -38,6 +61,18 @@ class PersistentEmbeddingStore:
         self._lock = threading.RLock()
         self._connection: Optional[sqlite3.Connection] = None
         try:
+            if read_only:
+                self._connection = sqlite3.connect(
+                    self.path.resolve().as_uri() + "?mode=ro&immutable=1",
+                    uri=True, check_same_thread=False,
+                )
+                self._connection.execute("PRAGMA mmap_size=1073741824")
+                if self._connection.execute(
+                    "SELECT 1 FROM candidate_embeddings WHERE model_key = ? LIMIT 1",
+                    (self.model_key,),
+                ).fetchone() is None:
+                    raise ValueError("dictionary has no vectors for this model")
+                return
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self._connection = sqlite3.connect(
                 str(self.path), timeout=30.0, check_same_thread=False
@@ -69,16 +104,10 @@ class PersistentEmbeddingStore:
                 )
                 """
             )
-            # A model update invalidates every old vector.  Removing old
-            # generations keeps the user's persistent dictionary bounded.
-            self._connection.execute(
-                "DELETE FROM candidate_embeddings WHERE model_key <> ?",
-                (self.model_key,),
-            )
             self._connection.commit()
-        except (OSError, sqlite3.Error) as exc:
+        except (OSError, sqlite3.Error, ValueError) as exc:
             LOG.warning("candidate embedding store disabled: %s", exc)
-            self._connection = None
+            self.close()
 
     @property
     def enabled(self) -> bool:
@@ -97,9 +126,9 @@ class PersistentEmbeddingStore:
                     placeholders = ",".join("?" for _ in chunk)
                     rows = self._connection.execute(
                         f"SELECT word FROM candidate_embeddings WHERE model_key = ? "
-                        f"AND dimension = ? AND length(embedding) = ? "
+                        f"AND dimension = ? AND length(embedding) IN (?, ?) "
                         f"AND word IN ({placeholders})",
-                        [self.model_key, self.dimension, self.dimension * 2, *chunk],
+                        [self.model_key, self.dimension, self.dimension * 2, self.dimension + 4, *chunk],
                     ).fetchall()
                     present.update(str(row[0]) for row in rows)
         except sqlite3.Error as exc:
@@ -107,7 +136,7 @@ class PersistentEmbeddingStore:
             return unique
         return [word for word in unique if word not in present]
 
-    def get_many(self, words: Iterable[str]) -> Mapping[str, np.ndarray]:
+    def get_many(self, words: Iterable[str]) -> dict[str, np.ndarray]:
         unique = list(dict.fromkeys(str(word) for word in words if str(word)))
         if not unique or self._connection is None:
             return {}
@@ -127,15 +156,17 @@ class PersistentEmbeddingStore:
                     for word, dimension, blob in rows:
                         if int(dimension) != self.dimension:
                             continue
-                        vector = np.frombuffer(blob, dtype=np.float16)
-                        if vector.size != self.dimension:
+                        vector = _decode_vector_blob(blob, self.dimension)
+                        if vector is None:
                             continue
-                        result[str(word)] = vector.astype(np.float32, copy=True)
+                        result[str(word)] = vector
         except sqlite3.Error as exc:
             LOG.warning("could not read candidate embedding store: %s", exc)
         return result
 
-    def put_many(self, words: Iterable[str], embeddings: np.ndarray) -> None:
+    def put_many(
+        self, words: Iterable[str], embeddings: np.ndarray, *, quantize_int8: bool = False
+    ) -> None:
         if self._connection is None:
             return
         unique = [str(word) for word in words if str(word)]
@@ -150,7 +181,7 @@ class PersistentEmbeddingStore:
                 self.model_key,
                 word,
                 self.dimension,
-                np.asarray(vector, dtype=np.float16).tobytes(),
+                _encode_vector_blob(vector, quantize_int8=quantize_int8),
                 time.time(),
             )
             for word, vector in zip(unique, values)
@@ -189,10 +220,10 @@ class PersistentEmbeddingStore:
                 for word, dimension, blob in rows:
                     if int(dimension) != self.dimension:
                         continue
-                    vector = np.frombuffer(blob, dtype=np.float16)
-                    if vector.size != self.dimension:
+                    vector = _decode_vector_blob(blob, self.dimension)
+                    if vector is None:
                         continue
-                    result[str(word)] = vector.astype(np.float32, copy=True)
+                    result[str(word)] = vector
         except sqlite3.Error as exc:
             LOG.warning("could not bulk-load candidate embedding store: %s", exc)
         return result

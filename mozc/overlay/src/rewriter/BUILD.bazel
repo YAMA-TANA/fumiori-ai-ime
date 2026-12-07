@@ -75,6 +75,10 @@ mozc_cc_library(
     name = "ai_ranker_client",
     srcs = ["ai_ranker_client.cc"],
     hdrs = ["ai_ranker_client.h"],
+    visibility = [
+        "//converter:__pkg__",
+        "//rewriter:__pkg__",
+    ],
 )
 
 mozc_cc_binary(
@@ -89,6 +93,8 @@ mozc_cc_library(
     hdrs = ["ai_rewriter.h"],
     deps = [
         ":ai_ranker_client",
+        ":fumiori_input_settings",
+        ":fumiori_typo_corrector",
         ":rewriter_interface",
         "//base:util",
         "//converter:attribute",
@@ -483,12 +489,62 @@ mozc_cc_test(
 )
 
 mozc_cc_library(
+    name = "fumiori_english",
+    srcs = ["english_detector.cc", "english_lexicon.inc"],
+    hdrs = ["english_detector.h"],
+    visibility = ["//engine:__pkg__", "//session:__pkg__"],
+)
+
+mozc_cc_library(
+    name = "fumiori_input_settings",
+    srcs = ["fumiori_input_settings.cc"],
+    hdrs = ["fumiori_input_settings.h"],
+    visibility = ["//engine:__pkg__", "//session:__pkg__"],
+)
+
+mozc_cc_library(
+    name = "fumiori_typo_corrector",
+    srcs = ["typo_corrector.cc"],
+    hdrs = ["typo_corrector.h"],
+    deps = [
+        ":fumiori_english",
+        "//base:japanese_util",
+        "//base:util",
+        "//converter:attribute",
+        "//converter:segments",
+        "//dictionary:dictionary_interface",
+        "//dictionary:dictionary_token",
+    ],
+)
+
+mozc_cc_test(
+    name = "fumiori_english_test",
+    size = "small",
+    srcs = ["fumiori_english_test.cc"],
+    deps = [":fumiori_english", "//testing:gunit_main"],
+)
+
+mozc_cc_test(
+    name = "fumiori_typo_corrector_test",
+    size = "small",
+    srcs = ["fumiori_typo_corrector_test.cc"],
+    deps = [
+        ":fumiori_typo_corrector",
+        "//converter:attribute",
+        "//dictionary:dictionary_token",
+        "//testing:gunit_main",
+    ],
+)
+
+mozc_cc_library(
     name = "language_aware_rewriter",
     srcs = [
         "language_aware_rewriter.cc",
     ],
     hdrs = ["language_aware_rewriter.h"],
     deps = [
+        ":fumiori_input_settings",
+        ":fumiori_typo_corrector",
         ":rewriter_interface",
         "//base:japanese_util",
         "//base:util",

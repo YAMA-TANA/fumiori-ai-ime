@@ -12,7 +12,7 @@ from typing import Any, Mapping, Optional
 # User-facing name for the GMO-targeted Fumiori build.  Keep the executable,
 # registry, and data-directory identifiers below stable for upgrade support.
 PRODUCT_NAME = "Fumiori AI IME"
-PRODUCT_VERSION = "2.3.3-beta"
+PRODUCT_VERSION = "2.4.9-beta"
 SETTINGS_SCHEMA = 1
 LEGACY_AUTOSTART_VALUE_NAME = "Yamatana-AI-IME"
 WINDOWS_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -51,6 +51,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "user_correction_priority": True,
     "modeless_halfwidth": True,
     "seamless_english": True,
+    "auto_english_phrase": True,
+    "typo_correction": True,
+    "typo_auto_commit_live": True,
     "halfwidth_punctuation": False,
     "compute_mode": "auto",
 }
@@ -113,6 +116,8 @@ def normalize_settings(raw: Optional[Mapping[str, Any]]) -> dict[str, Any]:
         source.get("seamless_english"),
         DEFAULT_SETTINGS["seamless_english"],
     )
+    for key in ("auto_english_phrase", "typo_correction", "typo_auto_commit_live"):
+        result[key] = _as_bool(source.get(key), DEFAULT_SETTINGS[key])
     result["halfwidth_punctuation"] = _as_bool(
         source.get("halfwidth_punctuation"),
         DEFAULT_SETTINGS["halfwidth_punctuation"],
@@ -225,6 +230,9 @@ def settings_runtime_signature(settings: Mapping[str, Any]) -> tuple[Any, ...]:
         normalized["user_correction_priority"],
         normalized["modeless_halfwidth"],
         normalized["seamless_english"],
+        normalized["auto_english_phrase"],
+        normalized["typo_correction"],
+        normalized["typo_auto_commit_live"],
         normalized["halfwidth_punctuation"],
         normalized["compute_mode"],
     )

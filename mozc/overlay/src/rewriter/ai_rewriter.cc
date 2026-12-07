@@ -1,16 +1,22 @@
 #include "rewriter/ai_rewriter.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <deque>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -20,21 +26,113 @@
 #include "converter/segments.h"
 #include "dictionary/dictionary_interface.h"
 #include "rewriter/ai_ranker_client.h"
+#include "rewriter/fumiori_input_settings.h"
+#include "rewriter/typo_corrector.h"
 
 namespace mozc {
+
+namespace ai_ranker {
+struct LiveRankJob {
+  std::vector<BatchSegmentInput> input;
+  std::wstring pipe_name;
+  std::shared_ptr<std::atomic<bool>> ready =
+      std::make_shared<std::atomic<bool>>(false);
+  std::unique_ptr<Segments> ranked_segments;
+  std::vector<size_t> indices;
+  std::string preceding_text;
+  std::string trailing_text;
+};
+}  // namespace ai_ranker
 
 AiRewriter::AiRewriter(std::wstring pipe_name)
     : AiRewriter(nullptr, std::move(pipe_name)) {}
 
 AiRewriter::AiRewriter(const dictionary::DictionaryInterface* dictionary,
                        std::wstring pipe_name)
-    : dictionary_(dictionary), pipe_name_(std::move(pipe_name)) {}
+    : dictionary_(dictionary), pipe_name_(std::move(pipe_name)) {
+#ifdef _WIN32
+  if (pipe_name_ == L"\\\\.\\pipe\\ai_ime_ranker") {
+    if (const wchar_t* override = _wgetenv(L"YAMATANA_RANKER_PIPE")) {
+      const std::wstring candidate(override);
+      if (candidate.starts_with(L"\\\\.\\pipe\\") && candidate.size() > 9) {
+        pipe_name_ = candidate;
+      }
+    }
+  }
+#endif
+}
 
 namespace {
 
 using Clock = std::chrono::steady_clock;
 
-constexpr size_t kMaxAiCandidateSurfaceLimit = 10;
+bool RankPreparedBatch(const std::wstring& pipe_name, bool live,
+                       const std::vector<ai_ranker::BatchSegmentInput>& batch,
+                       const std::vector<size_t>& batch_segment_indices,
+                       const std::string& preceding_text,
+                       const std::string& trailing_text, Segments* segments);
+
+// The converter owns the current revision. The queue holds weak references
+// so keystrokes that supersede a waiting revision discard its work.
+class LiveRankWorker {
+ public:
+  LiveRankWorker() : worker_([this] { Run(); }) {}
+  ~LiveRankWorker() {
+    {
+      std::lock_guard lock(mutex_);
+      stopping_ = true;
+    }
+    condition_.notify_one();
+    worker_.join();
+  }
+
+  void Enqueue(const std::shared_ptr<ai_ranker::LiveRankJob>& job) {
+    {
+      std::lock_guard lock(mutex_);
+      std::erase_if(queue_, [](const auto& entry) { return entry.expired(); });
+      queue_.push_back(job);
+    }
+    condition_.notify_one();
+  }
+
+ private:
+  void Run() {
+    for (;;) {
+      std::shared_ptr<ai_ranker::LiveRankJob> job;
+      {
+        std::unique_lock lock(mutex_);
+        condition_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
+        if (stopping_) return;
+        // Always serve the latest unexpired live composition revision first so
+        // fast typing never backs up behind stale keystrokes.
+        while (!queue_.empty()) {
+          auto candidate = queue_.back().lock();
+          queue_.pop_back();
+          if (candidate) {
+            job = std::move(candidate);
+            break;
+          }
+        }
+        std::erase_if(queue_, [](const auto& entry) { return entry.expired(); });
+      }
+      if (!job || job.use_count() <= 1) continue;
+      // Same ranking policy as Space, on a private snapshot.
+      // The worker never accesses the mutable editor composition.
+      RankPreparedBatch(job->pipe_name, true, job->input, job->indices,
+                        job->preceding_text, job->trailing_text,
+                        job->ranked_segments.get());
+      job->ready->store(true);
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable condition_;
+  std::deque<std::weak_ptr<ai_ranker::LiveRankJob>> queue_;
+  bool stopping_ = false;
+  std::thread worker_;
+};
+
+constexpr size_t kMaxAiCandidateSurfaceLimit = 20;
 constexpr size_t kNormalCandidateSurfaceLimit = 9;
 constexpr size_t kSupplementalCandidateSurfaceLimit = 1;
 constexpr size_t kMinInternalPhraseContextChars = 4;
@@ -49,10 +147,20 @@ int RemainingBudgetMs(const Clock::time_point& deadline) {
           .count());
 }
 
+std::vector<std::string> SupplementalSurfacesForReading(
+    absl::string_view reading);
+
 bool IsRerankableSegment(const converter::Segment& segment) {
   // Never overwrite segments whose boundaries were explicitly fixed/resized
   // by the user, or whose rank-1 candidate comes from the user dictionary.
-  if (segment.segment_type() != converter::Segment::FREE) {
+  // Exception: segments resized by our own deterministic supplemental-prefix
+  // table carry FIXED_BOUNDARY and must still receive supplemental candidates
+  // and AI reranking.
+  if (segment.segment_type() == converter::Segment::FIXED_BOUNDARY) {
+    if (SupplementalSurfacesForReading(segment.key()).empty()) {
+      return false;
+    }
+  } else if (segment.segment_type() != converter::Segment::FREE) {
     return false;
   }
   if (segment.candidates_size() > 0 &&
@@ -303,11 +411,29 @@ struct SupplementalSurfaceSpec {
 
 const std::vector<SupplementalSurfaceSpec>& SupplementalSurfaceSpecs() {
   static const std::vector<SupplementalSurfaceSpec> kSpecs = {
-      {"えーぴーあい", "API"},
+      // Modern IT / business acronyms often split or katakanized by Mozc OSS.
       {"えーぴーあいれんけい", "API連携"},
+      {"えーぴーあい", "API"},
+      {"ゆーあーるえる", "URL"},
+      {"ゆーえすびー", "USB"},
+      {"えすえぬえす", "SNS"},
+      {"えいちてぃーえむえる", "HTML"},
+      {"ぴーでぃーえふ", "PDF"},
+      {"しーぴーゆー", "CPU"},
+      {"じーぴーゆー", "GPU"},
+      {"しーえすえす", "CSS"},
+      {"じぇいそん", "JSON"},
+      {"えすきゅーえる", "SQL"},
+      {"わいふぁい", "Wi-Fi"},
+      {"えーあい", "AI"},
+      // Modern proper nouns & technical compounds split by Mozc OSS 2010 dict.
+      {"さいたまし", "さいたま市"},
+      {"ほくあふりか", "北アフリカ"},
+      {"いちじじょうほう", "一次情報"},
+      {"にじじょうほう", "二次情報"},
       {"けんしん", "健診"},
-      {"じゅうごにち", "15日"},
-      {"にせんにじゅうろくねんど", "2026年度"},
+      // Common short numeric phrases (more complex spoken numerals are handled
+      // by the general MatchSpokenNumeralUnit parser below).
       {"じゅっこ", "10個"},
       {"さんじ", "3時"},
       {"ごにん", "5人"},
@@ -317,11 +443,251 @@ const std::vector<SupplementalSurfaceSpec>& SupplementalSurfaceSpecs() {
   return kSpecs;
 }
 
+bool StartsWithToken(absl::string_view text, absl::string_view prefix) {
+  return text.size() >= prefix.size() &&
+         text.substr(0, prefix.size()) == prefix;
+}
+
+// Parses a spoken Japanese non-negative integer (e.g. "にせんにじゅうろく" ->
+// 2026, "せんにひゃく" -> 1200, "さんじゅっ" -> 30, "れい" -> 0).
+// Returns bytes consumed and sets |value| and |morpheme_count|.
+size_t ParseSpokenJapaneseInt(absl::string_view text, int64_t* value,
+                              int* morpheme_count) {
+  static constexpr std::pair<const char*, int> kDigits[] = {
+      {"きゅう", 9}, {"よん", 4}, {"なな", 7}, {"いち", 1}, {"いっ", 1},
+      {"さん", 3},   {"ろく", 6}, {"ろっ", 6}, {"はち", 8}, {"はっ", 8},
+      {"しち", 7},   {"に", 2},   {"ご", 5},   {"く", 9},   {"し", 4},
+      {"れい", 0},   {"ぜろ", 0},
+  };
+  static constexpr std::pair<const char*, int> kMultipliers[] = {
+      {"ひゃく", 100}, {"びゃく", 100}, {"ぴゃく", 100},
+      {"せん", 1000},  {"ぜん", 1000},
+      {"じゅう", 10},  {"じゅっ", 10},
+  };
+
+  size_t pos = 0;
+  int64_t total = 0;
+  int64_t pending_digit = -1;
+  int count = 0;
+  int last_mult = 100000;
+
+  while (pos < text.size()) {
+    // Try multiplier first (e.g. じゅう, ひゃく, せん).
+    int mult = 0;
+    size_t mult_len = 0;
+    for (const auto& [k, v] : kMultipliers) {
+      const absl::string_view sv(k);
+      if (StartsWithToken(text.substr(pos), sv) && v < last_mult) {
+        mult = v;
+        mult_len = sv.size();
+        break;
+      }
+    }
+    if (mult > 0) {
+      if (pending_digit == 0) break;  // "れいじゅう" is invalid.
+      const int64_t factor = (pending_digit > 0) ? pending_digit : 1;
+      total += factor * mult;
+      pending_digit = -1;
+      last_mult = mult;
+      pos += mult_len;
+      ++count;
+      continue;
+    }
+
+    // Try single digit.
+    if (pending_digit >= 0) break;  // Two bare digits in a row without multiplier.
+    int digit = -1;
+    size_t digit_len = 0;
+    for (const auto& [k, v] : kDigits) {
+      const absl::string_view sv(k);
+      if (StartsWithToken(text.substr(pos), sv)) {
+        // Avoid consuming "れい"/"ぜろ" after higher place values.
+        if (v == 0 && count > 0) continue;
+        digit = v;
+        digit_len = sv.size();
+        break;
+      }
+    }
+    if (digit < 0) break;
+    pending_digit = digit;
+    pos += digit_len;
+    ++count;
+    if (digit == 0) break;
+  }
+
+  if (pending_digit >= 0) {
+    total += pending_digit;
+  }
+  if (count == 0) return 0;
+  *value = total;
+  *morpheme_count = count;
+  return pos;
+}
+
+// General parser for spoken Japanese numerals + units (clock times, decimals,
+// percentages, yen amounts, dates, years) that Mozc OSS commonly splits across
+// segments (e.g. "ごごにじさんじゅっぷん" -> "午後2時30分",
+// "せんにひゃくえん" -> "1200円", "にせんえん" -> "2000円",
+// "れいてんごびょう" -> "0.5秒").
+bool MatchSpokenNumeralUnit(absl::string_view reading, size_t* matched_bytes,
+                            std::string* formatted_surface) {
+  size_t pos = 0;
+  std::string prefix_out;
+  bool has_prefix = false;
+  bool is_ampm = false;
+
+  if (StartsWithToken(reading, "ごぜん")) {
+    prefix_out = "午前";
+    pos = strlen("ごぜん");
+    has_prefix = true;
+    is_ampm = true;
+  } else if (StartsWithToken(reading, "ごご")) {
+    prefix_out = "午後";
+    pos = strlen("ごご");
+    has_prefix = true;
+    is_ampm = true;
+  } else if (StartsWithToken(reading, "だい")) {
+    prefix_out = "第";
+    pos = strlen("だい");
+    has_prefix = true;
+  } else if (StartsWithToken(reading, "まいなす")) {
+    prefix_out = "マイナス";
+    pos = strlen("まいなす");
+    has_prefix = true;
+  }
+
+  int64_t int_val = 0;
+  int morphemes = 0;
+  const size_t int_bytes =
+      ParseSpokenJapaneseInt(reading.substr(pos), &int_val, &morphemes);
+  if (int_bytes == 0) return false;
+  pos += int_bytes;
+
+  // Optional decimal part ("てん" + single spoken digit, e.g. "れいてんご" -> "0.5").
+  std::string num_str = std::to_string(int_val);
+  bool has_decimal = false;
+  if (StartsWithToken(reading.substr(pos), "てん")) {
+    const size_t after_ten = pos + strlen("てん");
+    static constexpr std::pair<const char*, char> kDecDigits[] = {
+        {"きゅう", '9'}, {"よん", '4'}, {"なな", '7'}, {"いち", '1'},
+        {"さん", '3'},   {"ろく", '6'}, {"はち", '8'}, {"に", '2'},
+        {"ご", '5'},     {"く", '9'},   {"れい", '0'}, {"ぜろ", '0'},
+    };
+    size_t dpos = after_ten;
+    std::string frac;
+    while (frac.size() < 3 && dpos < reading.size()) {
+      bool found = false;
+      for (const auto& [k, ch] : kDecDigits) {
+        const absl::string_view sv(k);
+        if (StartsWithToken(reading.substr(dpos), sv)) {
+          frac.push_back(ch);
+          dpos += sv.size();
+          found = true;
+          break;
+        }
+      }
+      if (!found) break;
+    }
+    if (!frac.empty()) {
+      num_str.push_back('.');
+      num_str.append(frac);
+      pos = dpos;
+      has_decimal = true;
+    }
+  }
+
+  const absl::string_view rest = reading.substr(pos);
+
+  // Special case: clock time "Xじ[Yふん/ぷん|はん]" (e.g. "ごごにじさんじゅっぷん"
+  // -> "午後2時30分", "くじさんじゅっぷん" -> "9時30分").
+  if (!has_decimal && int_val >= 0 && int_val <= 24 &&
+      StartsWithToken(rest, "じ") && !StartsWithToken(rest, "じかん") &&
+      !StartsWithToken(rest, "じょう")) {
+    const size_t after_ji = pos + strlen("じ");
+    const absl::string_view tail = reading.substr(after_ji);
+    if (StartsWithToken(tail, "はん")) {
+      *matched_bytes = after_ji + strlen("はん");
+      *formatted_surface = prefix_out + num_str + "時半";
+      return true;
+    }
+    int64_t min_val = 0;
+    int min_morphs = 0;
+    const size_t min_bytes = ParseSpokenJapaneseInt(tail, &min_val, &min_morphs);
+    if (min_bytes > 0 && min_val >= 1 && min_val <= 59) {
+      const absl::string_view after_min = tail.substr(min_bytes);
+      size_t fun_len = 0;
+      if (StartsWithToken(after_min, "ふん")) {
+        fun_len = strlen("ふん");
+      } else if (StartsWithToken(after_min, "ぷん")) {
+        fun_len = strlen("ぷん");
+      }
+      if (fun_len > 0) {
+        *matched_bytes = after_ji + min_bytes + fun_len;
+        *formatted_surface =
+            prefix_out + num_str + "時" + std::to_string(min_val) + "分";
+        return true;
+      }
+    }
+    if (is_ampm) {
+      *matched_bytes = after_ji;
+      *formatted_surface = prefix_out + num_str + "時";
+      return true;
+    }
+    return false;
+  }
+
+  // Standard unit suffix table.
+  struct UnitSpec {
+    const char* reading;
+    const char* surface;
+    bool require_compound_or_prefix;
+  };
+  static constexpr UnitSpec kUnits[] = {
+      {"ぱーせんと", "%", false},
+      {"ねんど", "年度", false},
+      {"めーとる", "メートル", false},
+      {"えん", "円", true},
+      {"びょう", "秒", true},
+      {"ふん", "分", true},
+      {"ぷん", "分", true},
+      {"じかん", "時間", true},
+      {"にち", "日", true},
+      {"がつ", "月", true},
+      {"ねん", "年", true},
+      {"にん", "人", true},
+      {"ばい", "倍", true},
+      {"ど", "度", true},
+      {"い", "位", true},
+  };
+
+  for (const UnitSpec& u : kUnits) {
+    const absl::string_view uk(u.reading);
+    if (!StartsWithToken(rest, uk)) continue;
+    // Guard against ordinary homophones like "いちえん" / "ごふん" / "いちじ":
+    // require either compound numeral (>=2 morphemes or >=10), decimal, or prefix.
+    const bool is_compound = (morphemes >= 2) || (int_val >= 10) || has_decimal;
+    if (u.require_compound_or_prefix && !is_compound && !has_prefix) {
+      continue;
+    }
+    // Avoid "ごごに" + "にち" false match when prefix is am/pm.
+    if (is_ampm) continue;
+    // For "い" ("位"), only match with "だい" ("第") prefix to avoid
+    // colliding with "じゅうい" (獣医), "にじゅうい", etc.
+    if (uk == "い" && prefix_out != "第") continue;
+    // For "ど" ("度"), require prefix ("マイナス") or decimal or >=10.
+    if (uk == "ど" && !has_prefix && !has_decimal && int_val < 10) continue;
+    *matched_bytes = pos + uk.size();
+    *formatted_surface = prefix_out + num_str + u.surface;
+    return true;
+  }
+  return false;
+}
+
 std::vector<std::string> SupplementalSurfacesForReading(
     absl::string_view reading) {
   std::vector<std::string> result;
   size_t longest_bytes = 0;
-  const char* selected_surface = nullptr;
+  std::string selected_surface;
   for (const SupplementalSurfaceSpec& spec : SupplementalSurfaceSpecs()) {
     const absl::string_view key(spec.reading);
     if (reading.size() < key.size() ||
@@ -331,10 +697,33 @@ std::vector<std::string> SupplementalSurfacesForReading(
     longest_bytes = key.size();
     selected_surface = spec.surface;
   }
-  if (selected_surface != nullptr) {
-    result.emplace_back(selected_surface);
-    result.back().append(reading.substr(longest_bytes).data(),
-                         reading.substr(longest_bytes).size());
+  size_t num_bytes = 0;
+  std::string num_surface;
+  if (MatchSpokenNumeralUnit(reading, &num_bytes, &num_surface) &&
+      num_bytes > longest_bytes) {
+    longest_bytes = num_bytes;
+    selected_surface = std::move(num_surface);
+  }
+  if (longest_bytes > 0) {
+    // Only emit a supplemental candidate if the remaining suffix is empty or a
+    // short trailing particle (<= 3 bytes / 1 kana char, e.g. の/を/が/に/は/で/と/へ/も).
+    const absl::string_view tail = reading.substr(longest_bytes);
+    bool valid_tail = tail.empty();
+    if (!valid_tail) {
+      static const char* const kTrailingParticles[] = {
+          "の", "を", "が", "に", "は", "で", "と", "へ", "も",
+      };
+      for (const char* particle : kTrailingParticles) {
+        if (tail == particle) {
+          valid_tail = true;
+          break;
+        }
+      }
+    }
+    if (valid_tail) {
+      result.emplace_back(std::move(selected_surface));
+      result.back().append(tail.data(), tail.size());
+    }
   }
   return result;
 }
@@ -348,8 +737,35 @@ size_t SupplementalPrefixChars(absl::string_view reading) {
       longest_bytes = std::max(longest_bytes, key.size());
     }
   }
+  size_t num_bytes = 0;
+  std::string num_surface;
+  if (MatchSpokenNumeralUnit(reading, &num_bytes, &num_surface)) {
+    longest_bytes = std::max(longest_bytes, num_bytes);
+  }
   if (longest_bytes == 0) return 0;
+  // Include an immediately following 1-char Japanese particle so resizing never
+  // strands a lone particle (e.g. "に" -> "2") in its own segment.
+  const absl::string_view tail = reading.substr(longest_bytes);
+  static const char* const kTrailingParticles[] = {
+      "の", "を", "が", "に", "は", "で", "と", "へ", "も",
+  };
+  for (const char* particle : kTrailingParticles) {
+    const absl::string_view p(particle);
+    if (tail.size() >= p.size() && tail.substr(0, p.size()) == p) {
+      longest_bytes += p.size();
+      break;
+    }
+  }
   return Util::CharsLen(reading.substr(0, longest_bytes));
+}
+
+bool HasSupplementalSegment(const Segments& segments) {
+  for (const converter::Segment& segment : segments.conversion_segments()) {
+    if (!SupplementalSurfacesForReading(segment.key()).empty()) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void AddSupplementalCandidates(converter::Segment* segment) {
@@ -419,6 +835,127 @@ bool ParseCandidateId(absl::string_view id, size_t candidate_count,
   return true;
 }
 
+bool IsClockOrDateSurface(absl::string_view v) {
+  // Matches HH:MM (e.g. "17:09", "9:30") or YYYY/MM/DD or YYYY-MM-DD.
+  if (v.size() >= 4 && v.size() <= 5) {
+    const size_t colon = v.find(':');
+    if (colon >= 1 && colon <= 2 && colon + 3 == v.size()) {
+      bool all_digits = true;
+      for (size_t i = 0; i < v.size(); ++i) {
+        if (i == colon) continue;
+        if (v[i] < '0' || v[i] > '9') {
+          all_digits = false;
+          break;
+        }
+      }
+      if (all_digits) return true;
+    }
+  }
+  if (v.size() >= 8 && v.size() <= 10) {
+    const size_t sep1 = v.find_first_of("/-");
+    if (sep1 == 4) {
+      const size_t sep2 = v.find_first_of("/-", sep1 + 1);
+      if (sep2 != absl::string_view::npos && sep2 > sep1 + 1 &&
+          sep2 + 1 < v.size()) {
+        bool all_digits = true;
+        for (size_t i = 0; i < v.size(); ++i) {
+          if (i == sep1 || i == sep2) continue;
+          if (v[i] < '0' || v[i] > '9') {
+            all_digits = false;
+            break;
+          }
+        }
+        if (all_digits) return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool ReadingLooksLikeTimeOrDate(absl::string_view reading) {
+  for (unsigned char c : reading) {
+    if (c >= '0' && c <= '9') return true;
+  }
+  static const char* const kTimeDateHints[] = {
+      "じ", "ふん", "ぷん", "ねん", "がつ", "にち", "じこく", "ひづけ",
+  };
+  for (const char* hint : kTimeDateHints) {
+    if (reading.find(hint) != absl::string_view::npos) return true;
+  }
+  return false;
+}
+
+bool ContainsHalfwidthKatakana(absl::string_view v) {
+  // UTF-8 range for U+FF61..U+FF9F: EF BD A1 .. EF BE 9F.
+  for (size_t i = 0; i + 2 < v.size(); ++i) {
+    const unsigned char b0 = static_cast<unsigned char>(v[i]);
+    const unsigned char b1 = static_cast<unsigned char>(v[i + 1]);
+    const unsigned char b2 = static_cast<unsigned char>(v[i + 2]);
+    if (b0 == 0xEF &&
+        ((b1 == 0xBD && b2 >= 0xA1) || (b1 == 0xBE && b2 <= 0x9F))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Filters out noisy non-lexical candidates injected by Mozc's special
+// rewriters (DateRewriter current clock "17:09" for "いま", SymbolRewriter
+// geometric symbols "〇", isolated 1-char ASCII letters "U"/"S"/"L",
+// halfwidth katakana, emoticons/emoji) so the AI ranker never promotes them
+// over real Japanese words. Never filters rank 0 (Mozc Top-1 baseline).
+bool IsNoisyRewriterCandidateForAi(const converter::Segment& segment,
+                                   size_t index) {
+  if (index == 0 || index >= segment.candidates_size()) return false;
+  const converter::Candidate& cand = segment.candidate(index);
+  if (cand.attributes & (converter::Attribute::USER_DICTIONARY |
+                         converter::Attribute::SUPPLEMENTAL_MODEL |
+                         converter::Attribute::ENGLISH)) {
+    return false;
+  }
+  const absl::string_view value(cand.value);
+  const absl::string_view key(segment.key());
+  const absl::string_view desc(cand.description);
+
+  // 1. Block DateRewriter / FortuneRewriter / DiceRewriter / VersionRewriter
+  //    injections (e.g. "いま" -> "17:09" / "17時9分").
+  if (desc.find("現在時刻") != absl::string_view::npos ||
+      desc.find("おみくじ") != absl::string_view::npos ||
+      desc.find("サイコロ") != absl::string_view::npos ||
+      desc.find("バージョン") != absl::string_view::npos ||
+      desc.find("顔文字") != absl::string_view::npos ||
+      desc.find("絵文字") != absl::string_view::npos) {
+    return true;
+  }
+  if (IsClockOrDateSurface(value) && !ReadingLooksLikeTimeOrDate(key) &&
+      !IsClockOrDateSurface(segment.candidate(0).value)) {
+    return true;
+  }
+
+  // 2. Block halfwidth katakana candidates (e.g. "ｴｰｱｲﾆ").
+  if (ContainsHalfwidthKatakana(value)) return true;
+
+  // 3. Block isolated 1-char ASCII letter ("U", "S", "L") or lone geometric
+  //    symbol ("〇", "○", "●") when reading is >= 2 Japanese chars and Top-1
+  //    is normal Japanese text.
+  const size_t key_chars = Util::CharsLen(key);
+  if (key_chars >= 2) {
+    if (value.size() == 1 &&
+        ((value[0] >= 'A' && value[0] <= 'Z') ||
+         (value[0] >= 'a' && value[0] <= 'z'))) {
+      if (segment.candidate(0).value.size() > 1) return true;
+    }
+    static const char* const kLoneSymbols[] = {
+        "〇", "○", "●", "△", "□", "×", "◎", "◇", "◆", "☆", "★",
+    };
+    for (const char* sym : kLoneSymbols) {
+      if (value == sym && segment.candidate(0).value != sym) return true;
+    }
+  }
+
+  return false;
+}
+
 std::vector<size_t> SelectDistinctCandidateSurfaces(
     const converter::Segment& segment) {
   std::vector<size_t> selected;
@@ -428,6 +965,9 @@ std::vector<size_t> SelectDistinctCandidateSurfaces(
   supplemental.reserve(kSupplementalCandidateSurfaceLimit);
   surfaces.reserve(kMaxAiCandidateSurfaceLimit);
   for (size_t i = 0; i < segment.candidates_size(); ++i) {
+    if (IsNoisyRewriterCandidateForAi(segment, i)) {
+      continue;
+    }
     const std::string value(segment.candidate(i).value);
     if (std::find(surfaces.begin(), surfaces.end(), value) != surfaces.end()) {
       continue;
@@ -443,12 +983,13 @@ std::vector<size_t> SelectDistinctCandidateSurfaces(
     }
   }
 
-  // Reserve one slot for a high-value numeric/abbreviation supplement when
-  // one exists, but fill all ten slots with ordinary candidates otherwise.
+  // Place high-value numeric/abbreviation supplements right after Mozc Top-1
+  // so they compete fairly without receiving a rank-10+ prior penalty.
   if (!supplemental.empty() && selected.size() >= kMaxAiCandidateSurfaceLimit) {
     selected.pop_back();
     surfaces.pop_back();
   }
+  size_t insert_pos = selected.empty() ? 0 : 1;
   for (const size_t index : supplemental) {
     if (selected.size() >= kMaxAiCandidateSurfaceLimit ||
         selected.size() >= kNormalCandidateSurfaceLimit +
@@ -459,14 +1000,18 @@ std::vector<size_t> SelectDistinctCandidateSurfaces(
     if (std::find(surfaces.begin(), surfaces.end(), value) != surfaces.end()) {
       continue;
     }
-    selected.push_back(index);
-    surfaces.push_back(value);
+    selected.insert(selected.begin() + static_cast<ptrdiff_t>(insert_pos), index);
+    surfaces.insert(surfaces.begin() + static_cast<ptrdiff_t>(insert_pos), value);
+    ++insert_pos;
   }
 
   // If no supplement was present, or a duplicate supplement did not consume
-  // the reserved slot, use the remaining ordinary candidates up to ten.
+  // the reserved slot, use the remaining ordinary candidates up to twenty.
   for (size_t i = 0; i < segment.candidates_size() &&
                      selected.size() < kMaxAiCandidateSurfaceLimit; ++i) {
+    if (IsNoisyRewriterCandidateForAi(segment, i)) {
+      continue;
+    }
     const std::string value(segment.candidate(i).value);
     if (segment.candidate(i).attributes &
             converter::Attribute::SUPPLEMENTAL_MODEL ||
@@ -598,9 +1143,51 @@ std::string AppendIfNotAlreadyAtEnd(std::string base,
   return base;
 }
 
+std::string RawAsciiForSegment(const Segments& segments, size_t index,
+                               const composer::ComposerData& composer) {
+  const auto& segment = segments.conversion_segment(index);
+  size_t start = 0;
+  for (size_t i = 0; i < index; ++i) {
+    start += segments.conversion_segment(i).key_len();
+  }
+  std::string actual;
+  Util::Utf8SubString(composer.GetQueryForConversion(), start, segment.key_len(),
+                      &actual);
+  if (actual != segment.key()) return {};
+  std::string raw = composer.GetRawSubString(start, segment.key_len());
+  if (raw.size() > 512 || !std::all_of(raw.begin(), raw.end(),
+          [](unsigned char ch) { return ch >= 0x20 && ch <= 0x7e; })) return {};
+  return raw;
+}
+
+bool AddAmbiguousLatinCandidate(std::string raw, converter::Segment* segment) {
+  if (raw.size() < 2 || raw.size() > 5 || segment->candidates_size() == 0) return false;
+  std::string lower = raw;
+  Util::LowerString(&lower);
+  constexpr std::string_view kAlternatives[] = {
+      "ai", "ui", "app", "make", "take", "code", "data", "log", "run", "test",
+  };
+  if (std::find(std::begin(kAlternatives), std::end(kAlternatives), lower) ==
+      std::end(kAlternatives)) return false;
+  if (lower == "ai") raw = "AI";
+  if (lower == "ui") raw = "UI";
+  for (const auto* candidate : segment->candidates()) {
+    if (candidate->value == raw) return false;
+  }
+  const int index = static_cast<int>(std::min<size_t>(4, segment->candidates_size()));
+  auto* candidate = segment->insert_candidate(index);
+  candidate->key = candidate->content_key = segment->key();
+  candidate->value = candidate->content_value = raw;
+  candidate->attributes = converter::Attribute::ENGLISH |
+                          converter::Attribute::NO_LEARNING |
+                          converter::Attribute::NO_VARIANTS_EXPANSION;
+  return true;
+}
+
 ai_ranker::BatchSegmentInput BuildBatchSegmentInput(
     const Segments& segments, size_t index, absl::string_view document_prefix,
-    absl::string_view document_suffix) {
+    absl::string_view document_suffix,
+    const composer::ComposerData* composer = nullptr) {
   const converter::Segment& segment = segments.conversion_segment(index);
   const std::vector<size_t> selected_indices =
       SelectDistinctCandidateSurfaces(segment);
@@ -616,68 +1203,29 @@ ai_ranker::BatchSegmentInput BuildBatchSegmentInput(
   input.reserve(selected_indices.size());
   for (const size_t candidate_index : selected_indices) {
     const converter::Candidate& candidate = segment.candidate(candidate_index);
+    const bool is_supplemental =
+        (candidate.attributes & converter::Attribute::SUPPLEMENTAL_MODEL) != 0;
     input.push_back({"c" + std::to_string(candidate_index),
                      CandidateFocusText(candidate.value, affixes),
-                     static_cast<int>(input.size() + 1)});
+                     static_cast<int>(input.size() + 1), candidate.value,
+                     (candidate.attributes & converter::Attribute::TYPING_CORRECTION) != 0,
+                     is_supplemental ? std::nullopt : std::optional<int>(candidate.cost),
+                     is_supplemental ? std::nullopt : std::optional<int>(candidate.wcost)});
   }
-  return {"s" + std::to_string(index), std::move(preceding),
-          std::move(following),
-          std::string(segment.key().data(), segment.key().size()),
-          std::move(input)};
-}
-
-std::vector<ai_ranker::BatchSegmentInput> BuildPrefetchBatch(
-    const Segments& segments, absl::string_view document_prefix,
-    absl::string_view document_suffix) {
-  std::vector<ai_ranker::BatchSegmentInput> batch;
-  batch.reserve(segments.conversion_segments_size());
-  for (size_t index = 0; index < segments.conversion_segments_size(); ++index) {
-    ai_ranker::BatchSegmentInput input = BuildBatchSegmentInput(
-        segments, index, document_prefix, document_suffix);
-    // The prefetch wire format reuses the batch schema.  The server computes
-    // the context vector and warms candidate embeddings, but does not rank or
-    // reorder anything; Space can then perform dot products only.
-    batch.push_back(std::move(input));
+  ai_ranker::BatchSegmentInput result{
+      "s" + std::to_string(index), std::move(preceding), std::move(following),
+      std::string(segment.key()), std::move(input)};
+  if (segments.conversion_segments_size() <= 24) {
+    result.document_preceding_text = document_prefix;
+    result.document_following_text = document_suffix;
+    for (const auto& item : segments.conversion_segments()) {
+      result.composition_readings.emplace_back(item.key());
+    }
   }
-  return batch;
-}
-
-std::string CommittedConversionValue(const Segments& segments) {
-  std::string value;
-  for (const converter::Segment& segment : segments.conversion_segments()) {
-    if (segment.candidates_size() == 0) continue;
-    value.append(segment.candidate(0).value);
+  if (composer != nullptr) {
+    result.raw_ascii = RawAsciiForSegment(segments, index, *composer);
   }
-  return value;
-}
-
-std::string ContextAfterCommit(const ConversionRequest& request,
-                               const Segments& segments) {
-  std::string preceding(request.context().preceding_text());
-  if (preceding.empty()) {
-    // Mozc often supplies the previous commits only as history segments.
-    // Rewrite() uses this same fallback for the next Space request.
-    preceding = segments.history_value();
-  }
-  return AppendIfNotAlreadyAtEnd(std::move(preceding),
-                                 CommittedConversionValue(segments));
-}
-
-std::vector<ai_ranker::BatchSegmentInput> BuildNextContextPrefetchBatch(
-    const ConversionRequest& request, const Segments& segments) {
-  const std::string committed_value = CommittedConversionValue(segments);
-  if (committed_value.empty()) return {};
-
-  std::string preceding = ContextAfterCommit(request, segments);
-  std::string following(request.context().following_text());
-
-  // The context-prefetch wire format intentionally reuses the batch schema.
-  // Candidate vectors are not touched by the context-prefetch handler; this
-  // single inert candidate only satisfies the shared transport schema.
-  std::vector<ai_ranker::CandidateInput> marker_candidates = {
-      {"c0", "文脈", 1}};
-  return {{"post-commit-context", std::move(preceding),
-           std::move(following), "", std::move(marker_candidates)}};
+  return result;
 }
 
 std::vector<ai_ranker::BatchSegmentInput> BuildUserFeedbackBatch(
@@ -716,35 +1264,6 @@ std::vector<ai_ranker::BatchSegmentInput> BuildUserFeedbackBatch(
     });
   }
   return feedback;
-}
-
-std::string MakeNextContextPrefetchKey(const ConversionRequest& request,
-                                       const Segments& segments) {
-  std::string key = ContextAfterCommit(request, segments);
-  key.push_back('\0');
-  key.append(request.context().following_text().data(),
-             request.context().following_text().size());
-  return key;
-}
-
-std::string MakeCandidatePrefetchKey(const Segments& segments,
-                                     absl::string_view document_prefix,
-                                     absl::string_view document_suffix) {
-  std::string key;
-  // Candidate vectors depend only on the conversion range and candidate
-  // surfaces.  Surrounding text belongs exclusively to the context key.
-  (void)document_prefix;
-  (void)document_suffix;
-  for (const converter::Segment& segment : segments.conversion_segments()) {
-    key.push_back('\0');
-    key.append(segment.key().data(), segment.key().size());
-    for (const size_t index : SelectDistinctCandidateSurfaces(segment)) {
-      key.push_back('\0');
-      key.append(segment.candidate(index).value.data(),
-                  segment.candidate(index).value.size());
-    }
-  }
-  return key;
 }
 
 bool HasCandidateInternalPhraseContext(const converter::Segment& segment) {
@@ -841,57 +1360,179 @@ bool ApplySelectedPermutation(
   return true;
 }
 
-bool ApplyWinner(converter::Segment* segment,
-                 const ai_ranker::BatchSegmentResult& result,
-                 double minimum_confidence) {
+std::optional<size_t> EligibleWinner(
+    const converter::Segment* segment,
+    const ai_ranker::BatchSegmentResult& result, double minimum_confidence) {
   if (segment == nullptr || result.confidence < minimum_confidence) {
-    return false;
+    return std::nullopt;
   }
   size_t winner_index = 0;
   if (!ParseCandidateId(result.winner_id, segment->candidates_size(),
                         &winner_index) || winner_index == 0) {
-    return false;
+    return std::nullopt;
   }
-  segment->move_candidate(static_cast<int>(winner_index), 0);
+  if ((segment->candidate(winner_index).attributes &
+       converter::Attribute::TYPING_CORRECTION) &&
+      (!fumiori::GetInputSettings().typo_auto_commit_live ||
+       result.confidence < 0.9)) {
+    return std::nullopt;
+  }
+  return winner_index;
+}
+
+bool ApplyWinner(converter::Segment* segment,
+                 const ai_ranker::BatchSegmentResult& result,
+                 double minimum_confidence) {
+  const auto winner = EligibleWinner(segment, result, minimum_confidence);
+  if (!winner) return false;
+  segment->move_candidate(static_cast<int>(*winner), 0);
   MarkRerankedCandidate(segment->mutable_candidate(0));
   return true;
+}
+
+bool ApplyBatchOrder(converter::Segment* segment,
+                     const ai_ranker::BatchSegmentResult& result,
+                     double minimum_confidence, bool allow_promotion = true) {
+  if (result.candidate_order.empty()) {
+    return allow_promotion && ApplyWinner(segment, result, minimum_confidence);
+  }
+  const std::string first = "c" + std::to_string(
+      allow_promotion ? EligibleWinner(segment, result, minimum_confidence).value_or(0)
+                      : 0);
+  if (std::find(result.candidate_order.begin(), result.candidate_order.end(), first) ==
+      result.candidate_order.end()) {
+    return false;
+  }
+  std::vector<ai_ranker::RankedCandidate> order{{first, 0.0, 1}};
+  for (const auto& id : result.candidate_order) {
+    if (id != first) order.push_back({id, 0.0, static_cast<int>(order.size() + 1)});
+  }
+  return ApplySelectedPermutation(segment, order, SelectDistinctCandidateSurfaces(*segment));
+}
+
+bool RankPreparedBatch(const std::wstring& pipe_name, bool live,
+                       const std::vector<ai_ranker::BatchSegmentInput>& batch,
+                       const std::vector<size_t>& batch_segment_indices,
+                       const std::string& preceding_text,
+                       const std::string& trailing_text, Segments* segments) {
+  const auto deadline = Clock::now() +
+      std::chrono::milliseconds(ai_ranker::kDefaultTimeoutMs);
+  ai_ranker::Client client(pipe_name);
+  auto rank = [&](const std::vector<ai_ranker::BatchSegmentInput>& input,
+                  std::vector<ai_ranker::BatchSegmentResult>* output) {
+    const int budget = RemainingBudgetMs(deadline);
+    if (budget <= 0) return false;
+    // Keep realtime transport/telemetry separate, not the ranking policy.
+    return live ? client.RankRealtimeBatch(input, budget, output)
+                : client.RankBatch(input, budget, output);
+  };
+  std::vector<ai_ranker::BatchSegmentResult> initial_results;
+  if (!rank(batch, &initial_results)) {
+    return false;
+  }
+
+  std::vector<size_t> retry_indices;
+  retry_indices.reserve(batch.size());
+  bool any_reordered = false;
+  for (size_t batch_index = 0; batch_index < batch.size(); ++batch_index) {
+    const auto result_it = std::find_if(
+        initial_results.begin(), initial_results.end(), [&](const auto& result) {
+          return result.id == batch[batch_index].id;
+        });
+    auto* segment = segments->mutable_conversion_segment(batch_segment_indices[batch_index]);
+    if (result_it != initial_results.end()) {
+      segment->set_correction_score_gap(result_it->score_gap);
+    }
+    if (result_it == initial_results.end() || result_it->confidence < kBatchHighConfidence) {
+      retry_indices.push_back(batch_index);
+      continue;
+    }
+    any_reordered =
+        ApplyBatchOrder(segment, *result_it, kBatchHighConfidence) || any_reordered;
+  }
+
+  // Only retry uncertain segments on explicit conversion when an earlier
+  // segment actually changed context. Multi-Slot already scores all segments
+  // jointly in one bidirectional pass (plus server-side conditional 2-pass),
+  // so retrying unchanged segments in live mode or when nothing moved only
+  // wastes sequential IPC roundtrips.
+  if (!live && any_reordered && !retry_indices.empty()) {
+    size_t retried = 0;
+    for (const size_t batch_index : retry_indices) {
+      const size_t segment_index = batch_segment_indices[batch_index];
+      converter::Segment* segment =
+          segments->mutable_conversion_segment(segment_index);
+      if (segment == nullptr) continue;
+      const auto initial = std::find_if(
+          initial_results.begin(), initial_results.end(),
+          [&](const auto& result) { return result.id == batch[batch_index].id; });
+      const std::vector<size_t> selected_indices =
+          SelectDistinctCandidateSurfaces(*segment);
+      if (selected_indices.size() < 2 || retried >= 4) {
+        if (initial != initial_results.end()) {
+          any_reordered =
+              ApplyBatchOrder(segment, *initial, kBatchHighConfidence, false) ||
+              any_reordered;
+        }
+        continue;
+      }
+      ++retried;
+      const std::vector<ai_ranker::BatchSegmentInput> retry = {
+          BuildBatchSegmentInput(*segments, segment_index, preceding_text,
+                                 trailing_text)};
+      std::vector<ai_ranker::BatchSegmentResult> retry_results;
+      if (rank(retry, &retry_results) &&
+          retry_results.size() == 1) {
+        if (retry_results[0].score_gap) {
+          segment->set_correction_score_gap(retry_results[0].score_gap);
+        }
+        any_reordered =
+            ApplyBatchOrder(segment, retry_results[0], kRetryMinimumConfidence) || any_reordered;
+      } else if (initial != initial_results.end()) {
+        any_reordered =
+            ApplyBatchOrder(segment, *initial, kBatchHighConfidence, false) || any_reordered;
+      }
+    }
+  } else {
+    for (const size_t batch_index : retry_indices) {
+      const auto initial = std::find_if(
+          initial_results.begin(), initial_results.end(),
+          [&](const auto& result) { return result.id == batch[batch_index].id; });
+      if (initial != initial_results.end()) {
+        auto* segment = segments->mutable_conversion_segment(
+            batch_segment_indices[batch_index]);
+        any_reordered =
+            ApplyBatchOrder(segment, *initial, kBatchHighConfidence, false) ||
+            any_reordered;
+      }
+    }
+  }
+
+  return any_reordered;
 }
 
 }  // namespace
 
 int AiRewriter::capability(const ConversionRequest& request) const {
-  // A realtime predictor request is the background-prefetch path only while
-  // Mozc marks it as a slow-rewriter-skipping request.  Some Mozc conversion
-  // flows keep the predictor marker on the final Space/Enter request; those
-  // requests must continue into the explicit ranking path below.
-  if (request.options().used_in_predictor_realtime_conversion &&
-      request.options().skip_slow_rewriters) {
-    // RealtimeDecoder intentionally keeps request_type=CONVERSION while it
-    // asks the actual converter for the top prediction. MergerRewriter
-    // dispatches by request_type, so returning only PREDICTION silently skips
-    // the context prefetch in the production path.
-    return RewriterInterface::CONVERSION | RewriterInterface::PREDICTION;
-  }
-  if (request.options().skip_slow_rewriters) {
+  // The realtime decoder invokes the conversion rewriters even though its
+  // result is used for prediction. Other low-cost predictor paths skip AI.
+  if (request.options().skip_slow_rewriters &&
+      !request.options().used_in_predictor_realtime_conversion) {
     return RewriterInterface::NOT_AVAILABLE;
   }
-  // Mozc's realtime conversion path can deliver the final candidate list as
-  // PREDICTION even when the user commits it with Space/Enter. The marker
-  // path above handles background prefetch; ordinary prediction requests
-  // must also reach the final cached dot-product ranking pass.
   return RewriterInterface::CONVERSION | RewriterInterface::PREDICTION;
 }
 
 std::optional<RewriterInterface::ResizeSegmentsRequest>
 AiRewriter::CheckResizeSegmentsRequest(const ConversionRequest& request,
                                        const Segments& segments) const {
-  if (request.options().skip_slow_rewriters ||
-      request.options().used_in_predictor_realtime_conversion ||
+  const bool live = request.options().used_in_predictor_realtime_conversion;
+  if ((request.options().skip_slow_rewriters && !live) ||
       segments.resized()) {
     return std::nullopt;
   }
   const size_t count = segments.conversion_segments_size();
-  if (count == 0 || count > 6 || dictionary_ == nullptr) {
+  if (count == 0 || count > 12 || dictionary_ == nullptr) {
     return std::nullopt;
   }
 
@@ -900,13 +1541,20 @@ AiRewriter::CheckResizeSegmentsRequest(const ConversionRequest& request,
   // calls.  Keep deterministic supplemental-prefix resizing below, but leave
   // semantic boundary decisions to Mozc so the AI path stays one batch request
   // per conversion.
-  const std::string reading = FullReading(segments);
-  const size_t supplemental_prefix_chars = SupplementalPrefixChars(reading);
-  if (supplemental_prefix_chars > 0 && supplemental_prefix_chars <= 12) {
-    ResizeSegmentsRequest resize_request = {.segment_index = 0};
-    resize_request.segment_sizes[0] =
-        static_cast<uint8_t>(supplemental_prefix_chars);
-    return resize_request;
+  for (size_t seg_idx = 0; seg_idx < count; ++seg_idx) {
+    std::string remaining;
+    for (size_t j = seg_idx; j < count; ++j) {
+      remaining.append(segments.conversion_segment(j).key());
+    }
+    const size_t supplemental_prefix_chars = SupplementalPrefixChars(remaining);
+    if (supplemental_prefix_chars > 0 && supplemental_prefix_chars <= 20 &&
+        Util::CharsLen(segments.conversion_segment(seg_idx).key()) <
+            supplemental_prefix_chars) {
+      ResizeSegmentsRequest resize_request = {.segment_index = seg_idx};
+      resize_request.segment_sizes[0] =
+          static_cast<uint8_t>(supplemental_prefix_chars);
+      return resize_request;
+    }
   }
   return std::nullopt;
 }
@@ -919,124 +1567,59 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
 
   // Immediately inject any user-registered words from Fumiori's local user
   // dictionary so newly added entries work in 0 ms without restarting Mozc.
-  const bool user_dict_applied = ApplyLocalUserDictionary(segments);
-
-  if (request.options().used_in_predictor_realtime_conversion &&
-      request.options().skip_slow_rewriters) {
-    // Space-free live conversion + zero-miss prefetch path:
-    // Send the full conversion segments with trigger="realtime".  On a warm
-    // cache the server scores via dot-product in <1ms and returns winners that
-    // we apply immediately (no Space key needed).  On any cache miss the
-    // server asynchronously prefetches BOTH context (including multi-segment
-    // alternatives) and candidates, returning baseline immediately so typing
-    // never blocks.
-    std::string live_preceding(request.context().preceding_text());
-    if (live_preceding.empty()) {
-      live_preceding = segments->history_value();
-    }
-    const std::string live_following(request.context().following_text());
-    std::vector<ai_ranker::BatchSegmentInput> live_batch;
-    std::vector<size_t> live_indices;
-    live_batch.reserve(segments->conversion_segments_size());
-    live_indices.reserve(segments->conversion_segments_size());
-    for (size_t index = 0; index < segments->conversion_segments_size();
-         ++index) {
-      const converter::Segment& segment = segments->conversion_segment(index);
-      if (!IsRerankableSegment(segment) || segment.candidates_size() < 2) {
-        continue;
+  bool user_dict_applied = ApplyLocalUserDictionary(segments);
+  const auto flags = fumiori::GetInputSettings();
+  const bool add_latin = flags.auto_english_phrase &&
+      request.context().input_field_type() == commands::Context::NORMAL;
+  if ((add_latin || (dictionary_ != nullptr && flags.typo_correction)) &&
+      !segments->resized() &&
+      request.request_type() == ConversionRequest::CONVERSION &&
+      request.composer().GetInputMode() == transliteration::HIRAGANA &&
+      request.composer().GetCursor() == request.composer().GetLength()) {
+    const size_t count = segments->conversion_segments_size();
+    // Candidate preparation is identical for live and explicit conversion.
+    for (size_t index = 0; index < count; ++index) {
+      auto* segment = segments->mutable_conversion_segment(index);
+      const std::string raw = RawAsciiForSegment(*segments, index, request.composer());
+      if (dictionary_ != nullptr && flags.typo_correction) {
+        user_dict_applied |= fumiori::AddJapaneseTypingCorrections(
+            raw, segment->key(), *dictionary_, flags.typo_auto_commit_live, segment);
       }
-      // Avoid mid-keystroke flicker on 1-char readings or user-learned history
-      // candidates during space-free realtime conversion.
-      if (Util::CharsLen(segment.key()) <= 1) {
-        continue;
-      }
-      if (segment.candidate(0).attributes &
-          converter::Attribute::USER_HISTORY_PREDICTION) {
-        continue;
-      }
-      live_batch.push_back(
-          BuildBatchSegmentInput(*segments, index, live_preceding,
-                                 live_following));
-      live_indices.push_back(index);
-    }
-    if (live_batch.empty()) return user_dict_applied;
-    constexpr size_t kMaxBatchSegs = 24;
-    if (live_batch.size() > kMaxBatchSegs) {
-      const size_t drop = live_batch.size() - kMaxBatchSegs;
-      live_batch.erase(live_batch.begin(), live_batch.begin() + drop);
-      live_indices.erase(live_indices.begin(), live_indices.begin() + drop);
-    }
-
-    std::string live_key = live_preceding;
-    live_key.push_back('\x1f');
-    live_key.append(live_following);
-    for (const auto& item : live_batch) {
-      live_key.push_back('\x1e');
-      live_key.append(item.reading);
-      for (const auto& cand : item.candidates) {
-        live_key.push_back('\x1d');
-        live_key.append(cand.value);
+      if (add_latin) {
+        user_dict_applied |= AddAmbiguousLatinCandidate(raw, segment);
       }
     }
-
-    std::vector<ai_ranker::BatchSegmentResult> live_results;
-    bool reused_cached_result = false;
-    {
-      std::lock_guard<std::mutex> lock(prefetch_mutex_);
-      if (live_key == last_realtime_request_key_ &&
-          !last_realtime_results_.empty()) {
-        live_results = last_realtime_results_;
-        reused_cached_result = true;
-      }
-    }
-    if (!reused_cached_result) {
-      ai_ranker::Client client(pipe_name_);
-      if (!client.RankRealtimeBatch(live_batch, 50, &live_results)) {
-        return user_dict_applied;
-      }
-      // Cache only settled/confident results (confidence >= 0.55) or when all
-      // segments returned non-zero confidence; a warming miss (0.50 baseline
-      // with background prefetch queued) must be retried on the next keystroke.
-      bool any_confident = false;
-      for (const auto& res : live_results) {
-        if (res.confidence >= kBatchHighConfidence) {
-          any_confident = true;
-          break;
-        }
-      }
-      if (any_confident) {
-        std::lock_guard<std::mutex> lock(prefetch_mutex_);
-        last_realtime_request_key_ = std::move(live_key);
-        last_realtime_results_ = live_results;
-      }
-    }
-    bool live_reordered = false;
-    for (size_t batch_index = 0; batch_index < live_batch.size();
-         ++batch_index) {
-      const auto result_it = std::find_if(
-          live_results.begin(), live_results.end(),
-          [&](const auto& result) {
-            return result.id == live_batch[batch_index].id;
-          });
-      if (result_it == live_results.end()) continue;
-      const size_t segment_index = live_indices[batch_index];
-      live_reordered =
-          ApplyWinner(segments->mutable_conversion_segment(segment_index),
-                      *result_it, kBatchHighConfidence) ||
-          live_reordered;
-    }
-    return live_reordered || user_dict_applied;
   }
 
-  if (request.options().skip_slow_rewriters) {
+  const bool live = request.options().used_in_predictor_realtime_conversion &&
+                    request.options().skip_slow_rewriters;
+  if (request.options().skip_slow_rewriters && !live) {
     return user_dict_applied;
   }
 
-  // Respect explicit human segment-boundary adjustments (Shift+Left/Right).
-  // Once the user resizes segments to fix a conversion unit, never override
-  // their boundary/candidate choice with AI reranking.
-  if (segments->resized()) {
-    return user_dict_applied;
+  const bool is_realtime = request.options().used_in_predictor_realtime_conversion;
+  if (segments->resized() && !is_realtime && !HasSupplementalSegment(*segments)) {
+    const int index = request.options().fumiori_correction_segment;
+    if (index < 0 || static_cast<size_t>(index) >= segments->conversion_segments_size() ||
+        request.incognito_mode()) {
+      return user_dict_applied;
+    }
+    auto* segment = segments->mutable_conversion_segment(index);
+    if (segment->segment_type() == converter::Segment::FIXED_VALUE ||
+        segment->candidates_size() < 2) {
+      return user_dict_applied;
+    }
+    const auto batch = BuildBatchSegmentInput(
+        *segments, index, request.context().preceding_text().empty()
+                              ? segments->history_value()
+                              : request.context().preceding_text(),
+        request.context().following_text(), &request.composer());
+    if (batch.candidates.size() < 2) return user_dict_applied;
+    std::vector<ai_ranker::BatchSegmentResult> results;
+    ai_ranker::Client client(pipe_name_);
+    return (client.RankBatch({batch}, 120, &results) && results.size() == 1 &&
+            ApplyBatchOrder(segment, results.front(), kBatchHighConfidence, false)) ||
+           user_dict_applied;
   }
 
   std::string preceding_text(request.context().preceding_text());
@@ -1056,25 +1639,25 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
   // whole-phrase surfaces, or modeless width/ASCII alternatives provide real
   // signals even when the host application exposes no surrounding document
   // text.
-  if (preceding_text.empty() &&
+  if (!live && preceding_text.empty() &&
       !has_in_composition_context && !has_internal_phrase_context) {
     return user_dict_applied;
   }
 
   size_t rerankable_segments = 0;
   for (size_t i = 0; i < segments->conversion_segments_size(); ++i) {
-    const converter::Segment& seg = segments->conversion_segment(i);
-    if (IsRerankableSegment(seg) && seg.candidates_size() >= 2) {
-      ++rerankable_segments;
+    converter::Segment* seg = segments->mutable_conversion_segment(i);
+    if (seg != nullptr && IsRerankableSegment(*seg)) {
+      AddSupplementalCandidates(seg);
+      if (seg->candidates_size() >= 2) {
+        ++rerankable_segments;
+      }
     }
   }
   if (rerankable_segments == 0) {
     return user_dict_applied;
   }
 
-  const Clock::time_point deadline =
-      Clock::now() + std::chrono::milliseconds(ai_ranker::kDefaultTimeoutMs);
-  ai_ranker::Client client(pipe_name_);
   std::vector<ai_ranker::BatchSegmentInput> batch;
   std::vector<size_t> batch_segment_indices;
   batch.reserve(rerankable_segments);
@@ -1089,13 +1672,11 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
       continue;
     }
 
-    AddSupplementalCandidates(segment);
-
     const std::vector<size_t> selected_indices =
         SelectDistinctCandidateSurfaces(*segment);
     if (selected_indices.size() < 2) continue;
     batch.push_back(BuildBatchSegmentInput(*segments, index, preceding_text,
-                                           trailing_text));
+                                           trailing_text, &request.composer()));
     batch_segment_indices.push_back(index);
   }
 
@@ -1108,66 +1689,64 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
                                 batch_segment_indices.begin() + drop);
   }
 
-  std::vector<ai_ranker::BatchSegmentResult> initial_results;
-  if (!client.RankBatch(batch, RemainingBudgetMs(deadline), &initial_results)) {
-    return user_dict_applied;
-  }
-
-  std::vector<size_t> retry_indices;
-  retry_indices.reserve(batch.size());
-  bool any_reordered = false;
-  for (size_t batch_index = 0; batch_index < batch.size(); ++batch_index) {
-    const auto result_it = std::find_if(
-        initial_results.begin(), initial_results.end(), [&](const auto& result) {
-          return result.id == batch[batch_index].id;
-        });
-    if (result_it == initial_results.end() ||
-        result_it->confidence < kBatchHighConfidence) {
-      retry_indices.push_back(batch_index);
-      continue;
+  if (live) {
+    if (auto* state = request.options().fumiori_live_rank; state != nullptr) {
+      if (!state->job) {
+        auto job = std::make_shared<ai_ranker::LiveRankJob>();
+        job->input = std::move(batch);
+        job->indices = std::move(batch_segment_indices);
+        job->preceding_text = preceding_text;
+        job->trailing_text = trailing_text;
+        job->pipe_name = pipe_name_;
+        job->ranked_segments = std::make_unique<Segments>(*segments);
+        state->ready = job->ready;
+        state->job = job;
+        static LiveRankWorker worker;
+        worker.Enqueue(job);
+        return user_dict_applied;
+      }
+      if (!state->ready->load() || state->job->input != batch ||
+          state->job->indices != batch_segment_indices) {
+        return user_dict_applied;
+      }
+      // Apply only the validated winner from the snapshot. Keep the current
+      // decoder's other candidates, attributes and history intact.
+      bool changed = false;
+      for (size_t i = 0; i < batch.size(); ++i) {
+        const size_t index = batch_segment_indices[i];
+        auto* segment = segments->mutable_conversion_segment(index);
+        const auto& ranked = state->job->ranked_segments->conversion_segment(index);
+        if (!IsRerankableSegment(*segment) || ranked.candidates_size() == 0) continue;
+        const auto& winner = ranked.candidate(0);
+        if (winner.value == segment->candidate(0).value) continue;
+        for (const auto& candidate : batch[i].candidates) {
+          size_t candidate_index = 0;
+          if (candidate.surface != winner.value ||
+              !ParseCandidateId(candidate.id, segment->candidates_size(),
+                                &candidate_index)) continue;
+          if ((segment->candidate(candidate_index).attributes &
+               converter::Attribute::TYPING_CORRECTION) &&
+              !fumiori::GetInputSettings().typo_auto_commit_live) break;
+          segment->move_candidate(static_cast<int>(candidate_index), 0);
+          MarkRerankedCandidate(segment->mutable_candidate(0));
+          changed = true;
+          break;
+        }
+      }
+      state->adopted |= changed;
+      return changed || user_dict_applied;
     }
-    const size_t segment_index = batch_segment_indices[batch_index];
-    any_reordered =
-        ApplyWinner(segments->mutable_conversion_segment(segment_index),
-                    *result_it, kBatchHighConfidence) || any_reordered;
   }
-
-  // Only uncertain segments pay for a second pass.  They are rebuilt in
-  // composition order so each later retry can see earlier winners.
-  for (const size_t batch_index : retry_indices) {
-    if (RemainingBudgetMs(deadline) <= 0) break;
-    const size_t segment_index = batch_segment_indices[batch_index];
-    converter::Segment* segment =
-        segments->mutable_conversion_segment(segment_index);
-    if (segment == nullptr) continue;
-    const std::vector<size_t> selected_indices =
-        SelectDistinctCandidateSurfaces(*segment);
-    if (selected_indices.size() < 2) continue;
-    const std::vector<ai_ranker::BatchSegmentInput> retry = {
-        BuildBatchSegmentInput(*segments, segment_index, preceding_text,
-                               trailing_text)};
-    std::vector<ai_ranker::BatchSegmentResult> retry_results;
-    if (!client.RankBatch(retry, RemainingBudgetMs(deadline), &retry_results) ||
-        retry_results.size() != 1) {
-      continue;
-    }
-    any_reordered = ApplyWinner(segment, retry_results[0],
-                                kRetryMinimumConfidence) || any_reordered;
-  }
-
-  return any_reordered || user_dict_applied;
+  return RankPreparedBatch(pipe_name_, live, batch, batch_segment_indices,
+                           preceding_text, trailing_text, segments) ||
+         user_dict_applied;
 }
 
 void AiRewriter::Finish(const ConversionRequest& request,
                         const Segments& segments) const {
-  {
-    std::lock_guard<std::mutex> lock(prefetch_mutex_);
-    last_realtime_request_key_.clear();
-    last_realtime_results_.clear();
-  }
   ai_ranker::Client client(pipe_name_);
 
-  // 1. Report any explicit human correction (where the user overrode an
+  // Report any explicit human correction (where the user overrode an
   // AI-promoted candidate) so the ranker learns immediately and never
   // repeats the mistake.
   const std::vector<ai_ranker::BatchSegmentInput> feedback =
@@ -1175,23 +1754,6 @@ void AiRewriter::Finish(const ConversionRequest& request,
   if (!feedback.empty()) {
     client.SendFeedbackBatch(feedback, 25);
   }
-
-  // 2. Prefetch the newly committed context so the next conversion starts
-  // warm with zero cache misses.
-  const std::vector<ai_ranker::BatchSegmentInput> prefetch =
-      BuildNextContextPrefetchBatch(request, segments);
-  if (prefetch.empty()) return;
-
-  const std::string context_key =
-      MakeNextContextPrefetchKey(request, segments);
-  {
-    std::lock_guard<std::mutex> lock(prefetch_mutex_);
-    if (context_key == last_context_prefetch_key_) return;
-  }
-
-  if (!client.PrefetchContextBatch(prefetch, 25)) return;
-  std::lock_guard<std::mutex> lock(prefetch_mutex_);
-  last_context_prefetch_key_ = context_key;
 }
 
 }  // namespace mozc

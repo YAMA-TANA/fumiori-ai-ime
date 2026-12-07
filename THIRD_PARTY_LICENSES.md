@@ -28,3 +28,7 @@
 Microsoft Visual C++ Runtime and Windows SDK/System Libraries may be included or required under Microsoft redistribution terms. ATL source/header files are not committed to this repository; the build locates them from a licensed Visual Studio installation on the runner.
 
 Before each public Release, maintainers must compare the locked dependencies and the generated runtime contents with this table and preserve all required license texts/notices in the installer.
+# English lexicon data
+
+- Unigram frequency ranks in `mozc/overlay/src/rewriter/english_lexicon.inc` are adapted from [wordfreq 3.1.1 by Robyn Speer](https://github.com/rspeer/wordfreq/tree/v3.1.1), including the sources named in [its NOTICE](https://github.com/rspeer/wordfreq/blob/v3.1.1/NOTICE.md). The adapted frequency data and spelling index are available under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). Generation ranks and filters the English list, adds technical vocabulary, and indexes spelling deletions.
+- Bigram frequencies are computed from public-domain texts in the [NLTK Gutenberg corpus](https://github.com/nltk/nltk_data/blob/gh-pages/packages/corpora/gutenberg.zip) and a small set of phrase examples in the generator.

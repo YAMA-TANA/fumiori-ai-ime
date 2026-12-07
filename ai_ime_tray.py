@@ -45,7 +45,7 @@ PRODUCT_DATA_DIR = product_data_dir()
 SETTINGS_FILE = default_settings_path()
 STATUS_FILE = PRODUCT_DATA_DIR / "ai_ime_status.json"
 LOG_DIR = PRODUCT_DATA_DIR / "logs"
-MODEL_LABEL = "ModernBERT 70M Dual-Encoder (IME Dot-Product)"
+MODEL_LABEL = "ModernBERT 130M Dual-Encoder (Super Hyper IME)"
 
 
 def _packaged_model_arguments(settings: dict[str, Any]) -> tuple[str, list[str]]:
@@ -58,6 +58,20 @@ def _packaged_model_arguments(settings: dict[str, Any]) -> tuple[str, list[str]]
     if getattr(sys, "_MEIPASS", None):
         roots.append(Path(getattr(sys, "_MEIPASS")))
     roots.extend((ROOT, ROOT / "_internal"))
+    override = os.environ.get("YAMATANA_MULTISLOT_MODEL")
+    if override:
+        return "dual_encoder", ["--ensemble-model", str(Path(override).resolve())]
+    multislot_names = (
+        "dual-encoder-v2-130m-int8.onnx",
+        "dual-encoder-v2-130m-fp16.onnx",
+        "dual-encoder-v2-70m-int8.onnx",
+        "dual-encoder-v2-70m-fp16.onnx",
+    )
+    for root in roots:
+        for fname in multislot_names:
+            path = root / "models" / "onnx" / fname
+            if path.is_file() and path.with_name("proj_heads.npz").is_file():
+                return "dual_encoder", ["--ensemble-model", str(path)]
     compute_mode = str(settings.get("compute_mode", "auto"))
     use_gpu = compute_mode in {"auto", "gpu"}
     if use_gpu:
@@ -428,11 +442,11 @@ class AIIMETray:
                 context_chars = data.get("last_context_chars")
                 candidate_count = data.get("last_candidate_count")
                 last_changed = "変更あり" if changed else "変更なし"
+                promoted_note = f"（元{promoted}位→1位）" if promoted is not None else ""
                 last = (
                     f"実IME要求: {requests}回 / 順位変更: {reordered}回\n"
                     f"第一候補の変更: {top_changed}回\n"
-                    f"最終推論: {latency} ms / {last_changed}"
-                    f"（元{promoted}位→1位）\n"
+                    f"最終推論: {latency} ms / {last_changed}{promoted_note}\n"
                     f"直前文脈: {context_chars}文字\n"
                     f"候補: {candidate_count}件（全候補を1バッチ採点）"
                 )

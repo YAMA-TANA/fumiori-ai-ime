@@ -60,9 +60,13 @@ mozc_win32_cc_prod_binary(
     ],
     deps = [
         ":win32_renderer_main_resources",
+        ":win32_dpi_util",
         ":win32_server",
+        ":window_manager",
         "//base/win32:scoped_com",
         "//base/win32:winmain",
+        "//bazel/win32:user32",
+        "//protocol:commands_cc_proto",
         "//renderer:init_mozc_renderer",
     ],
 )
@@ -250,8 +254,14 @@ mozc_cc_library(
 
 mozc_cc_library(
     name = "window_manager",
-    srcs = ["window_manager.cc"],
-    hdrs = ["window_manager.h"],
+    srcs = [
+        "input_strip_window.cc",
+        "window_manager.cc",
+    ],
+    hdrs = [
+        "input_strip_window.h",
+        "window_manager.h",
+    ],
     tags = MOZC_TAGS.WIN_ONLY,
     target_compatible_with = ["@platforms//os:windows"],
     deps = [
@@ -261,12 +271,19 @@ mozc_cc_library(
         ":win32_dpi_util",
         ":win32_renderer_util",
         "//base:coordinates",
+        "//base:util",
+        "//base/win32:input_strip_diagnostics",
+        "//base/win32:wide_char",
+        "//base/win32:win_util",
+        "//bazel/win32:gdi32",
+        "//bazel/win32:user32",
         "//client:client_interface",
         "//protocol:candidate_window_cc_proto",
         "//protocol:commands_cc_proto",
         "//protocol:renderer_cc_proto",
         "//renderer:window_util",
         "@com_google_absl//absl/log:check",
+        "@com_microsoft_wil//:wil",
     ],
 )
 
@@ -276,6 +293,23 @@ mozc_cc_library(
     hdrs = ["win32_font_util.h"],
     tags = MOZC_TAGS.WIN_ONLY,
     target_compatible_with = ["@platforms//os:windows"],
+)
+
+mozc_cc_test(
+    name = "input_strip_window_test",
+    size = "small",
+    srcs = ["input_strip_window_test.cc"],
+    tags = MOZC_TAGS.WIN_ONLY,
+    target_compatible_with = ["@platforms//os:windows"],
+    deps = [
+        ":window_manager",
+        "//bazel/win32:gdi32",
+        "//bazel/win32:user32",
+        "//protocol:commands_cc_proto",
+        "//protocol:renderer_cc_proto",
+        "//testing:gunit_main",
+        "@com_microsoft_wil//:wil",
+    ],
 )
 
 mozc_cc_library(

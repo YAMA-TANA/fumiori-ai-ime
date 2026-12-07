@@ -190,9 +190,26 @@ class RankerTests(unittest.TestCase):
             "segments": [{"id": "s0", "winner_id": "c1", "confidence": 0.81}],
         }
         self.assertEqual(validate_batch_response(response, normalized), response)
+        with_gap = {
+            **response,
+            "segments": [{**response["segments"][0], "score_gap": 0}],
+        }
+        with self.assertRaises(ProtocolError):
+            validate_batch_response(with_gap, normalized)
+        normalized["request_id"] = with_gap["request_id"] = "focus-batch-protocol"
+        self.assertEqual(validate_batch_response(with_gap, normalized), with_gap)
+        with_gap["segments"][0]["candidate_order"] = ["c1", "c0"]
+        self.assertEqual(validate_batch_response(with_gap, normalized), with_gap)
+        with_gap["segments"][0]["candidate_order"] = ["c1", "c1"]
+        with self.assertRaises(ProtocolError):
+            validate_batch_response(with_gap, normalized)
+        with_gap["segments"][0]["candidate_order"] = ["c1", "c0"]
+        with_gap["segments"][0]["score_gap"] = -1
+        with self.assertRaises(ProtocolError):
+            validate_batch_response(with_gap, normalized)
         with self.assertRaises(ProtocolError):
             validate_batch_response({
-                "request_id": "batch-protocol",
+                "request_id": normalized["request_id"],
                 "segments": [{
                     "id": "s0", "winner_id": "c1", "confidence": 0.81,
                     "score": 1.0,
@@ -210,12 +227,12 @@ class RankerTests(unittest.TestCase):
                 "read": "はな",
                 "candidates": [
                     {"id": f"c{i}", "text": f"候補{i}", "rank": i + 1}
-                    for i in range(10)
+                    for i in range(20)
                 ],
             }],
         }
         self.assertEqual(
-            len(validate_batch_request(req)["segments"][0]["candidates"]), 10
+            len(validate_batch_request(req)["segments"][0]["candidates"]), 20
         )
         output = process_line(
             (json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"),
@@ -226,7 +243,7 @@ class RankerTests(unittest.TestCase):
             len(json.loads(output)["segments"]), 1
         )
         req["segments"][0]["candidates"].append(
-            {"id": "c10", "text": "候補10", "rank": 11}
+            {"id": "c20", "text": "候補20", "rank": 21}
         )
         with self.assertRaises(ProtocolError):
             validate_batch_request(req)
@@ -266,6 +283,50 @@ class RankerTests(unittest.TestCase):
             now[0] = 0.03
             cache.rank({**cached, "request_id": "cache-3"})
             self.assertEqual(delegate.calls, 2)
+
+    def test_focus_live_and_space_share_ranking_policy_and_cache(self):
+        class CountingRanker:
+            def __init__(self):
+                self.calls = []
+
+            def rank_batch(self, req):
+                self.calls.append(req["inference_trigger"])
+                return {
+                    "request_id": req["request_id"],
+                    "segments": [{"id": "s0", "winner_id": "c1",
+                                  "confidence": 0.9}],
+                }
+
+            def rank_realtime_batch(self, req):
+                self.calls.append("legacy_realtime")
+                return {"request_id": req["request_id"],
+                        "segments": [{"id": "s0", "winner_id": "c0",
+                                      "confidence": 0.5}]}
+
+        req = {
+            "request_id": "focus-mozc-1", "inference_trigger": "realtime",
+            "segments": [{
+                "id": "s0", "preceding_text": "庭の", "following_text": "が咲く",
+                "read": "はな", "candidates": [
+                    {"id": "c0", "text": "鼻", "rank": 1},
+                    {"id": "c1", "text": "花", "rank": 2},
+                ],
+            }],
+        }
+        delegate = CountingRanker()
+        cache = ResponseCache(delegate)
+        live = json.loads(process_line(json.dumps(req).encode() + b"\n", cache))
+        space_req = {**req, "request_id": "focus-mozc-2",
+                     "inference_trigger": "explicit"}
+        space = json.loads(process_line(json.dumps(space_req).encode() + b"\n", cache))
+        self.assertEqual(live["segments"], space["segments"])
+        self.assertEqual(live["segments"][0]["winner_id"], "c1")
+        self.assertEqual(space["request_id"], "focus-mozc-2")
+        self.assertEqual(delegate.calls, ["explicit"])
+        legacy = {**req, "request_id": "mozc-legacy"}
+        old = json.loads(process_line(json.dumps(legacy).encode() + b"\n", cache))
+        self.assertEqual(old["segments"][0]["winner_id"], "c0")
+        self.assertEqual(delegate.calls, ["explicit", "legacy_realtime"])
 
     def test_response_cache_does_not_store_noncacheable_batch_fallback(self):
         class NonCacheableBatchResponse(dict):

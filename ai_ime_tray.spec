@@ -37,6 +37,8 @@ def asset(local_path, installed_path):
 def staged_asset(local_path, installed_path, output_name):
     """Copy a model to a stable package name before PyInstaller collects it."""
     source = Path(asset(local_path, installed_path))
+    if source.name == output_name:
+        return str(source)
     staged = ROOT / "build" / "pyinstaller-models" / output_name
     staged.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, staged)
@@ -49,14 +51,13 @@ block_cipher = None
 # without bundling 2.3GB of redundant CUDA/cuDNN DLLs.
 cuda_binaries = []
 
+multislot_dir = os.environ.get("YAMATANA_BUNDLE_MULTISLOT")
 all_datas = [
-    (staged_asset('build/onnx-model-70m-dual-encoder/dual-encoder-70m-fp16.onnx', 'models/onnx/dual-encoder-70m-fp16.onnx', 'dual-encoder-70m-fp16.onnx'), 'models/onnx'),
     (staged_asset('build/onnx-model-70m-dual-encoder/dual-encoder-70m-int8.onnx', 'models/onnx/dual-encoder-70m-int8.onnx', 'dual-encoder-70m-int8.onnx'), 'models/onnx'),
     (staged_asset('build/onnx-model-70m-lora3-20260909/ruri-ime-fp16.onnx', 'models/onnx/ruri-ime-lora3-fp16.onnx', 'ruri-ime-lora3-fp16.onnx'), 'models/onnx'),
     (staged_asset('build/onnx-model-70m-lora3-20260909/ruri-ime-int8.onnx', 'models/onnx/ruri-ime-lora3-int8.onnx', 'ruri-ime-lora3-int8.onnx'), 'models/onnx'),
     (staged_asset('build/onnx-model-70m-lora6-preceding-only-20260915/ruri-ime-fp16.onnx', 'models/onnx/ruri-ime-lora6-fp16.onnx', 'ruri-ime-lora6-fp16.onnx'), 'models/onnx'),
     (staged_asset('build/onnx-model-70m-lora6-preceding-only-20260915/ruri-ime-int8.onnx', 'models/onnx/ruri-ime-lora6-int8.onnx', 'ruri-ime-lora6-int8.onnx'), 'models/onnx'),
-    (asset('build/onnx-model-70m-dual-encoder/tokenizer.json', 'models/onnx/tokenizer.json'), 'models/onnx'),
     (asset('data/massive_homophone_database.json', 'data/massive_homophone_database.json'), 'data'),
     ('PRIVACY.md', 'documents'),
     ('LICENSE', 'documents'),
@@ -65,6 +66,41 @@ all_datas = [
     ('docs/SYSTEM_REQUIREMENTS_JA.md', 'documents'),
     ('docs/README_DISTRIBUTION_JA.md', 'documents'),
 ]
+
+if multislot_dir:
+    from scripts.build_candidate_vectors import packaged_vector_count
+
+    model_root = Path(multislot_dir).resolve()
+    multislot_model = None
+    for candidate_name in (
+        "dual-encoder-v2-130m-int8.onnx",
+        "dual-encoder-v2-130m-fp16.onnx",
+        "dual-encoder-v2-70m-int8.onnx",
+        "dual-encoder-v2-70m-fp16.onnx",
+    ):
+        p = model_root / candidate_name
+        if p.is_file():
+            multislot_model = p
+            break
+    if multislot_model is None:
+        raise FileNotFoundError(f"No Multi-Slot ONNX model found in {model_root}")
+    for filename in (multislot_model.name, "proj_heads.npz", "tokenizer.json",
+                     "candidate_vectors.sqlite3"):
+        source = model_root / filename
+        if not source.is_file():
+            raise FileNotFoundError(source)
+        all_datas.append((str(source), "models/onnx"))
+    if not packaged_vector_count(multislot_model,
+                                 model_root / "candidate_vectors.sqlite3"):
+        raise ValueError("The bundled Multi-Slot candidate vectors are incomplete or use different weights")
+    calibration = model_root / "ranking_calibration.json"
+    if calibration.is_file():
+        all_datas.append((str(calibration), "models/onnx"))
+else:
+    all_datas.extend([
+        (staged_asset('build/onnx-model-70m-dual-encoder/dual-encoder-70m-fp16.onnx', 'models/onnx/dual-encoder-70m-fp16.onnx', 'dual-encoder-70m-fp16.onnx'), 'models/onnx'),
+        (asset('build/onnx-model-70m-dual-encoder/tokenizer.json', 'models/onnx/tokenizer.json'), 'models/onnx'),
+    ])
 
 all_hidden = [
     'pystray',
@@ -88,6 +124,8 @@ all_hidden = [
     'ranker.onnx_ranker',
     'ranker.onnx_dual_encoder_base',
     'ranker.onnx_dual_encoder_ranker',
+    'ranker.multislot',
+    'ranker.typo_corrector',
     'ranker.custom_rules',
     'ranker.user_dictionary',
     'ranker.live_conversion',

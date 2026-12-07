@@ -371,7 +371,10 @@ class ResponseCache:
     @staticmethod
     def _key(request: Dict[str, Any]) -> str:
         value = dict(request)
-        value.pop("request_id", None)
+        request_id = str(value.pop("request_id", ""))
+        # Focus clients request candidate order/score gap in the response.
+        # Never let a legacy response without that information poison the cache.
+        value["_focus_response"] = request_id.startswith("focus-")
         return json.dumps(
             value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         )
@@ -447,6 +450,13 @@ class ResponseCache:
             ],
         }
 
+    def rank_paths(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        if hasattr(self._delegate, "rank_paths"):
+            return self._delegate.rank_paths(request)
+        paths = request.get("paths") or []
+        first_id = str(paths[0]["id"]) if paths else "p0"
+        return {"request_id": str(request.get("request_id", "paths")), "ok": True, "winner_id": first_id}
+
 
 def summarize_batch_reorder(
     request: Dict[str, Any], response: Dict[str, Any]
@@ -477,7 +487,9 @@ def process_line(line: bytes, ranker: Any) -> Optional[bytes]:
                     ranker.clear_cache()
                 entries_count = 0
                 if hasattr(ranker, "reload_user_dictionary"):
-                    entries_count = int(ranker.reload_user_dictionary(warm_embeddings=True))
+                    entries_count = int(ranker.reload_user_dictionary(
+                        warm_embeddings=getattr(ranker, "model_architecture", "") != "v2-multislot",
+                    ))
                 payload = {"request_id": req_id, "ok": True, "entries": entries_count}
                 return (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
             if cmd == "reload_settings":
@@ -493,11 +505,23 @@ def process_line(line: bytes, ranker: Any) -> Optional[bytes]:
                     ranker.modeless_halfwidth = bool(latest.get("modeless_halfwidth", True))
                 if hasattr(ranker, "seamless_english"):
                     ranker.seamless_english = bool(latest.get("seamless_english", True))
+                if hasattr(ranker, "auto_english_phrase"):
+                    ranker.auto_english_phrase = latest["auto_english_phrase"]
+                if hasattr(ranker, "typo_auto_commit_live"):
+                    ranker.typo_auto_commit_live = latest["typo_correction"] and latest["typo_auto_commit_live"]
                 payload = {"request_id": req_id, "ok": True}
                 return (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
             if cmd == "stats":
                 stats = ranker.cache_stats() if hasattr(ranker, "cache_stats") else {}
                 payload = {"request_id": req_id, "ok": True, "stats": stats}
+                return (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            if cmd == "rank_paths":
+                if hasattr(ranker, "rank_paths"):
+                    payload = ranker.rank_paths(request)
+                else:
+                    paths = request.get("paths") or []
+                    first_id = str(paths[0]["id"]) if paths else "p0"
+                    payload = {"request_id": req_id, "ok": True, "winner_id": first_id}
                 return (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
             raise ProtocolError(f"unknown control command: {cmd}")
         if isinstance(request, dict) and "segments" in request:
@@ -518,6 +542,15 @@ def process_line(line: bytes, ranker: Any) -> Optional[bytes]:
                             for segment in req_val["segments"]
                         ],
                     }
+            elif trigger == "realtime" and req_val["request_id"].startswith("focus-"):
+                # Current Mozc uses the explicit ranking policy for both modes.
+                # Preserve the realtime wire trigger for nonblocking UI/IPC,
+                # but share the explicit response cache and acceptance policy.
+                explicit = {**req_val, "inference_trigger": "explicit"}
+                if hasattr(ranker, "rank_batch"):
+                    response = ranker.rank_batch(explicit)
+                else:
+                    response = _compact_batch_fallback(explicit, ranker)
             elif trigger == "realtime":
                 if hasattr(ranker, "rank_realtime_batch"):
                     response = ranker.rank_realtime_batch(req_val)
@@ -748,7 +781,8 @@ def _windows_pipe_server(pipe_name: str, ranker: Any, show_ui: bool = True,
 
                 if runtime_status is not None:
                     p50, p95 = runtime_status.record_latency(latency_ms)
-                    is_ime = request_id.startswith("mozc-") and is_explicit
+                    is_mozc_id = request_id.startswith("mozc-") or request_id.startswith("focus-mozc-")
+                    is_ime = is_mozc_id and trigger in {"explicit", "realtime"}
                     updates: Dict[str, Any] = dict(
                         requests=int(runtime_status.data["requests"]) + 1,
                         ime_requests=(
@@ -761,9 +795,9 @@ def _windows_pipe_server(pipe_name: str, ranker: Any, show_ui: bool = True,
                         ipc_p50_ms=p50,
                         ipc_p95_ms=p95,
                         last_source=(
-                            "mozc" if is_ime else
+                            "mozc" if (is_mozc_id and is_explicit) else
                             "realtime" if trigger == "realtime" else
-                            "prefetch" if request_id.startswith("mozc-") else
+                            "prefetch" if is_mozc_id else
                             "control" if isinstance(observed, dict) and "command" in observed else
                             "probe"
                         ),
@@ -804,11 +838,12 @@ def _windows_pipe_server(pipe_name: str, ranker: Any, show_ui: bool = True,
                                 ),
                                 last_segment_count=len(observed["segments"]),
                             )
-                            LOG.info(
-                                "IME batch reorder changed_segments=%s promoted_segments=%s segments=%s",
-                                changed_count, promoted_count,
-                                len(observed["segments"]),
-                            )
+                            if is_explicit:
+                                LOG.info(
+                                    "IME batch reorder changed_segments=%s promoted_segments=%s segments=%s",
+                                    changed_count, promoted_count,
+                                    len(observed["segments"]),
+                                )
                         else:
                             changed, promoted_from = summarize_reorder(observed, response)
                             updates.update(
@@ -960,7 +995,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             ranker = OnnxDualEncoderIMEReranker(
                 settings=product_settings,
                 model_path=selected_model,
-                candidate_warmup_limit=500_000 if args.pipe else 0,
+                candidate_warmup_limit=0,
             )
             LOG.info(
                 "Dual-Encoder 70M ONNX model loaded in %.1f ms (device=%s, model=%s)",

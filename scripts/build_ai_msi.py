@@ -47,9 +47,12 @@ def _find_mozc_tool() -> Path:
     try:
         return _find_bazel_output("gui/tool/mozc_tool_win.exe")
     except FileNotFoundError:
-        fallback = ROOT / "build" / "extracted_mozc" / "PFiles" / "Mozc" / "mozc_tool.exe"
-        if fallback.exists():
-            return fallback.resolve()
+        for fallback in (
+            ROOT / "build" / "extracted_mozc" / "PFiles" / "Mozc" / "mozc_tool.exe",
+            Path(r"C:\Program Files (x86)\Yamatana AI IME\mozc_tool.exe"),
+        ):
+            if fallback.exists():
+                return fallback.resolve()
         raise
 
 
@@ -158,6 +161,7 @@ def _make_runtime_fragment(target: Path) -> int:
 def _stage_support_files() -> Path:
     qt = MOZC / "third_party" / "qt"
     extracted = ROOT / "build" / "extracted_mozc" / "PFiles" / "Mozc"
+    installed = Path(r"C:\Program Files (x86)\Yamatana AI IME")
     support = BUILD_DIR / "support"
     (support / "bin").mkdir(parents=True, exist_ok=True)
     (support / "plugins" / "platforms").mkdir(parents=True, exist_ok=True)
@@ -166,6 +170,8 @@ def _stage_support_files() -> Path:
         source = qt / "bin" / name
         if not source.exists():
             source = extracted / name
+        if not source.exists():
+            source = installed / name
         if not source.exists():
             raise FileNotFoundError(source)
         shutil.copy2(source, support / "bin" / name)
@@ -200,6 +206,8 @@ def _stage_support_files() -> Path:
         qwindows = extracted / "qwindows.dll"
     if not qwindows.exists():
         qwindows = extracted / "platforms" / "qwindows.dll"
+    if not qwindows.exists():
+        qwindows = installed / "platforms" / "qwindows.dll"
     if not qwindows.exists():
         raise FileNotFoundError(qwindows)
     shutil.copy2(qwindows, support / "plugins" / "platforms" / "qwindows.dll")
