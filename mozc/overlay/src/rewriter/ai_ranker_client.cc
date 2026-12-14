@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <charconv>
+#include <string_view>
 #include <cstring>
 #include <cstdint>
 #include <map>
@@ -91,39 +93,35 @@ HANDLE OpenPipeUntil(const std::wstring& pipe_name, ULONGLONG deadline) {
   return INVALID_HANDLE_VALUE;
 }
 
-void CancelAndClose(HANDLE pipe, OVERLAPPED* overlapped) {
+void CancelAndWait(HANDLE pipe, OVERLAPPED* overlapped) {
   // Keep stack OVERLAPPED storage alive until kernel cancellation completes.
   CancelIoEx(pipe, overlapped);
   WaitForSingleObject(overlapped->hEvent, INFINITE);
-  CloseHandle(overlapped->hEvent);
 }
 
-bool WriteDeadline(HANDLE pipe, const std::string& payload,
+bool WriteDeadline(HANDLE pipe, HANDLE event, const std::string& payload,
                    ULONGLONG deadline) {
   DWORD offset = 0;
   while (offset < payload.size()) {
     OVERLAPPED overlapped{};
-    overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!overlapped.hEvent) return false;
+    overlapped.hEvent = event;
     DWORD written = 0;
     const BOOL ok = WriteFile(pipe, payload.data() + offset,
                               static_cast<DWORD>(payload.size() - offset),
                               &written, &overlapped);
     const bool pending = !ok && GetLastError() == ERROR_IO_PENDING;
     if (!ok && !pending) {
-      CloseHandle(overlapped.hEvent);
       return false;
     }
     if (pending &&
         (RemainingMs(deadline) == 0 ||
          WaitForSingleObject(overlapped.hEvent, RemainingMs(deadline)) !=
              WAIT_OBJECT_0)) {
-      CancelAndClose(pipe, &overlapped);
+      CancelAndWait(pipe, &overlapped);
       return false;
     }
     const bool result =
         GetOverlappedResult(pipe, &overlapped, &written, FALSE) != FALSE;
-    CloseHandle(overlapped.hEvent);
     if (!result || written == 0 || written > payload.size() - offset) {
       return false;
     }
@@ -132,34 +130,32 @@ bool WriteDeadline(HANDLE pipe, const std::string& payload,
   return true;
 }
 
-bool ReadDeadline(HANDLE pipe, std::string* output, ULONGLONG deadline) {
+bool ReadDeadline(HANDLE pipe, HANDLE event, std::string* output, ULONGLONG deadline) {
   if (output == nullptr) return false;
   output->clear();
   while (output->size() < kMaxResponseBytes) {
     OVERLAPPED overlapped{};
-    overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!overlapped.hEvent) return false;
+    overlapped.hEvent = event;
     char buffer[4096];
     DWORD read = 0;
     const BOOL ok = ReadFile(pipe, buffer, sizeof(buffer), &read, &overlapped);
     const bool pending = !ok && GetLastError() == ERROR_IO_PENDING;
     if (!ok && !pending) {
-      CloseHandle(overlapped.hEvent);
       return false;
     }
     if (pending &&
         (RemainingMs(deadline) == 0 ||
          WaitForSingleObject(overlapped.hEvent, RemainingMs(deadline)) !=
              WAIT_OBJECT_0)) {
-      CancelAndClose(pipe, &overlapped);
+      CancelAndWait(pipe, &overlapped);
       return false;
     }
     const bool result =
         GetOverlappedResult(pipe, &overlapped, &read, FALSE) != FALSE;
-    CloseHandle(overlapped.hEvent);
     if (!result || read == 0) return false;
     output->append(buffer, buffer + read);
-    const size_t newline = output->find('\n');
+    if (output->size() > kMaxResponseBytes) return false;
+    const size_t newline = output->find('\n', output->size() - read);
     if (newline != std::string::npos) return newline + 1 == output->size();
   }
   return false;
@@ -186,8 +182,15 @@ class PersistentPipeSlot {
         handle_ = OpenPipeUntil(pipe_name_, deadline);
         if (handle_ == INVALID_HANDLE_VALUE) return false;
       }
-      if (WriteDeadline(handle_, payload, deadline) &&
-          ReadDeadline(handle_, response, deadline)) {
+      // One outstanding operation per locked slot. ReadFile/WriteFile reset
+      // the manual-reset event before pending I/O. Cancellation drains it.
+      if (!event_) event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+      if (!event_) {
+        CloseLocked();
+        return false;
+      }
+      if (WriteDeadline(handle_, event_, payload, deadline) &&
+          ReadDeadline(handle_, event_, response, deadline)) {
         return true;
       }
       CloseLocked();
@@ -198,6 +201,10 @@ class PersistentPipeSlot {
 
  private:
   void CloseLocked() {
+    if (event_) {
+      CloseHandle(event_);
+      event_ = nullptr;
+    }
     if (handle_ != INVALID_HANDLE_VALUE) {
       CloseHandle(handle_);
       handle_ = INVALID_HANDLE_VALUE;
@@ -207,6 +214,7 @@ class PersistentPipeSlot {
   std::mutex mutex_;
   std::wstring pipe_name_;
   HANDLE handle_ = INVALID_HANDLE_VALUE;
+  HANDLE event_ = nullptr;
 };
 
 PersistentPipeSlot& SharedPipeSlot() {
@@ -247,8 +255,7 @@ bool ParseResponse(const std::string& response, const std::string& request_id,
   size_t cursor = 0;
   while (cursor < list.size()) {
     std::smatch match;
-    const std::string tail = list.substr(cursor);
-    if (!std::regex_search(tail, match, item,
+    if (!std::regex_search(list.cbegin() + cursor, list.cend(), match, item,
                            std::regex_constants::match_continuous)) {
       return false;
     }
@@ -286,74 +293,70 @@ bool ParseBatchResponse(
   if (output == nullptr || response.empty() || response.back() != '\n') {
     return false;
   }
-  const std::string body = response.substr(0, response.size() - 1);
-  const std::string prefix =
-      "{\"request_id\":\"" + request_id + "\",\"segments\":[";
-  if (body.size() < prefix.size() + 2 ||
-      body.compare(0, prefix.size(), prefix) != 0 ||
-      body.substr(body.size() - 2) != "]}") {
-    return false;
-  }
-  const std::string list =
-      body.substr(prefix.size(), body.size() - prefix.size() - 2);
-  static const std::regex item(
-      "\\{\\\"id\\\":\\\"([A-Za-z0-9_.:-]+)\\\","
-      "\\\"winner_id\\\":\\\"([A-Za-z0-9_.:-]+)\\\","
-      "\\\"confidence\\\":((?:0|1)(?:\\.[0-9]+)?)"
-      "(?:,\\\"score_gap\\\":([0-9]{1,10}))?"
-      R"rx((?:,"candidate_order":\[("[A-Za-z0-9_.:-]+"(?:,"[A-Za-z0-9_.:-]+")*)\])?\})rx");
-  std::set<std::string> seen;
+  // The ranker emits a fixed, compact JSON schema. Consume it in place and
+  // validate IDs against the request before publishing any partial result.
+  std::string_view input(response);
+  auto take = [&](std::string_view prefix) {
+    if (!input.starts_with(prefix)) return false;
+    input.remove_prefix(prefix.size());
+    return true;
+  };
+  auto read_id = [&](std::string& id) {
+    if (!take("\"")) return false;
+    const size_t n = input.find('"');
+    if (n > 128) return false;
+    id.assign(input.substr(0, n));
+    input.remove_prefix(n + 1);
+    return SafeId(id);
+  };
+  if (!take("{\"request_id\":\"") || !take(request_id) ||
+      !take("\",\"segments\":[")) return false;
+  const bool focus = request_id.starts_with("focus-");
   std::vector<BatchSegmentResult> parsed;
-  size_t cursor = 0;
-  while (cursor < list.size()) {
-    std::smatch match;
-    const std::string tail = list.substr(cursor);
-    if (!std::regex_search(tail, match, item,
-                           std::regex_constants::match_continuous)) {
-      return false;
+  parsed.reserve(allowed.size());
+  for (size_t i = 0; i < allowed.size(); ++i) {
+    BatchSegmentResult row;
+    if ((i && !take(",")) || !take("{\"id\":") || !read_id(row.id) ||
+        !take(",\"winner_id\":") || !read_id(row.winner_id) ||
+        !take(",\"confidence\":")) return false;
+    const auto it = allowed.find(row.id);
+    if (it == allowed.end() || !it->second.count(row.winner_id)) return false;
+    for (const auto& prior : parsed) if (prior.id == row.id) return false;
+
+    if (input.empty() || (input.front() != '0' && input.front() != '1')) return false;
+    size_t n = 1;
+    if (input.size() > 1 && input[1] == '.') {
+      n = input.find_first_not_of("0123456789", 2);
+      if (n == 2 || n == input.npos) return false;
     }
-    const std::string segment_id = match[1].str();
-    const std::string winner_id = match[2].str();
-    double confidence = 0.0;
-    std::optional<int> score_gap;
-    try {
-      confidence = std::stod(match[3].str());
-      if (match[4].matched) score_gap = std::stoi(match[4].str());
-    } catch (...) {
+    const auto end = input.data() + n;
+    auto number = std::from_chars(input.data(), end, row.confidence);
+    if (number.ec != std::errc{} || number.ptr != end || row.confidence > 1)
       return false;
+    input.remove_prefix(n);
+    if (focus && take(",\"score_gap\":")) {
+      unsigned gap = 0;
+      auto value = std::from_chars(input.data(), input.data() + input.size(), gap);
+      if (value.ec != std::errc{} || gap > 1000000000 ||
+          (input.front() == '0' && value.ptr != input.data() + 1)) return false;
+      input.remove_prefix(value.ptr - input.data());
+      row.score_gap = static_cast<int>(gap);
     }
-    const auto allowed_it = allowed.find(segment_id);
-    if (allowed_it == allowed.end() || !seen.insert(segment_id).second ||
-        !allowed_it->second.count(winner_id) || !std::isfinite(confidence) ||
-        confidence < 0.0 || confidence > 1.0 ||
-        (score_gap && (*score_gap > 1000000000 ||
-                       !request_id.starts_with("focus-")))) {
-      return false;
-    }
-    std::vector<std::string> candidate_order;
-    if (match[5].matched) {
-      if (!request_id.starts_with("focus-")) return false;
-      std::istringstream order(match[5].str());
-      std::set<std::string> ordered_ids;
-      std::string quoted;
-      while (std::getline(order, quoted, ',')) {
-        const std::string id = quoted.substr(1, quoted.size() - 2);
-        if (!allowed_it->second.count(id) || !ordered_ids.insert(id).second) {
-          return false;
-        }
-        candidate_order.push_back(id);
+    if (focus && take(",\"candidate_order\":[")) {
+      auto& order = row.candidate_order;
+      order.reserve(it->second.size());
+      for (size_t k = 0; k < it->second.size(); ++k) {
+        std::string id;
+        if ((k && !take(",")) || !read_id(id) || !it->second.count(id) ||
+            std::find(order.begin(), order.end(), id) != order.end()) return false;
+        order.push_back(std::move(id));
       }
-      if (ordered_ids != allowed_it->second) return false;
+      if (!take("]")) return false;
     }
-    parsed.push_back({segment_id, winner_id, confidence, score_gap,
-                      std::move(candidate_order)});
-    cursor += static_cast<size_t>(match.length());
-    if (cursor < list.size()) {
-      if (list[cursor] != ',') return false;
-      ++cursor;
-    }
+    if (!take("}")) return false;
+    parsed.push_back(std::move(row));
   }
-  if (parsed.size() != allowed.size()) return false;
+  if (input != "]}\n") return false;
   *output = std::move(parsed);
   return true;
 }
@@ -434,14 +437,12 @@ bool BuildBatchPayload(
           !(*allowed)[segment.id].insert(candidate.id).second) {
         return false;
       }
-      std::string escaped_id;
       std::string escaped_value;
-      if (!EscapeJson(candidate.id, &escaped_id) ||
-          !EscapeJson(candidate.value, &escaped_value)) {
+      if (!EscapeJson(candidate.value, &escaped_value)) {
         return false;
       }
       if (candidate_index) json << ',';
-      json << "{\"id\":\"" << escaped_id << "\",\"text\":\""
+      json << "{\"id\":\"" << candidate.id << "\",\"text\":\""
            << escaped_value << "\",\"rank\":"
            << candidate.original_rank;
       if (!candidate.surface.empty() && candidate.surface != candidate.value) {
@@ -456,7 +457,7 @@ bool BuildBatchPayload(
     json << "]}";
   }
   json << "]}\n";
-  *payload = json.str();
+  *payload = std::move(json).str();
   return payload->size() <= kMaxRequestBytes;
 }
 
@@ -564,14 +565,12 @@ bool Client::Rank(const std::string& preceding_text,
         !allowed.insert(candidate.id).second) {
       return false;
     }
-    std::string escaped_id;
     std::string escaped_value;
-    if (!EscapeJson(candidate.id, &escaped_id) ||
-        !EscapeJson(candidate.value, &escaped_value)) {
+    if (!EscapeJson(candidate.value, &escaped_value)) {
       return false;
     }
     if (i) json << ',';
-    json << "{\"id\":\"" << escaped_id << "\",\"text\":\""
+    json << "{\"id\":\"" << candidate.id << "\",\"text\":\""
          << escaped_value << "\",\"rank\":" << candidate.original_rank
          << '}';
   }

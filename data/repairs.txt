@@ -1,0 +1,128 @@
+# 読み 表記 種類 関連語（空白区切り）
+えぬえいちけー NHK latin
+えぬえっちけー NHK latin
+えぬてぃーてぃー NTT latin
+じぇいあーる JR latin
+じぇーあーる JR latin
+びーびーしー BBC latin
+しーえぬえぬ CNN latin
+でぃーえぬえー DNA latin
+あーるえぬえー RNA latin
+ぴーしー PC latin
+おーえす OS latin
+えすでぃーじーず SDGs latin
+えいちてぃーてぃーぴー HTTP latin
+えいちてぃーてぃーぴーえす HTTPS latin
+じーぴーえす GPS latin
+えすえすでぃー SSD latin
+えいちでぃーでぃー HDD latin
+えいちでぃーえむあい HDMI latin
+じーぴーてぃー GPT latin
+えるえるえむ LLM latin
+しーえすぶい CSV latin
+きゅーあーるこーど QRコード latin
+えっくすせん X線 latin
+いいんかいふくしゅせき 委員会副主席 compound
+いいんかいふくいいんちょう 委員会副委員長 compound
+ふくいいんちょう 副委員長 compound
+ふくしゅせき 副主席 compound
+ぶっさんてん 物産展 compound
+ぶっさんてんとう 物産展等 compound
+ゆうしゃくしゃ 有爵者 compound
+はーどるきょうそう ハードル競走 compound
+きんせいたい 禁制帯 compound
+かかりうけ 係り受け compound
+きのうてきざんきりょう 機能的残気量 compound
+じゅんこうどうか 順行同化 compound
+ぎゃっこうどうか 逆行同化 compound
+ひかくせいさく 非核政策 term 核 軍縮 平和
+せいさんしゃ 清算者 term 法人 破産 解散 債務
+かんごし 漢語史 term 言語 日本語 国語 語彙
+こうせいし 校正紙 term 印刷 編集 出版 原稿
+はっこうしょ 発行所 term 出版 書籍 雑誌 印刷
+かんき 刊記 term 書誌 奥付 出版 古書
+かんき 官紀 term 公務員 行政 官僚 官庁
+ていせい 低声 term 耳元 囁 声量
+せんこう 旋光 term 糖液 偏光 光学 溶液
+せんこう 閃光 term 雷 稲妻 爆発 眩 火花
+こうか 香火 term 寺院 祈り 仏壇 供養
+こうか 口禍 term 失言 発言 舌禍
+こうか 降下 term 高度 飛行 着陸 気圧
+させい 嗄声 term 喉 声帯 発声
+そうこうしゃ 走行車 term 道路 高速 自動車 走行
+けんしょう 兼掌 term 部署 職務 兼任
+きかん 汽缶 term 蒸気 ボイラ
+きかん 気管 term 呼吸 肺 気道 咳
+しょうか 昇華 term 固体 液体 気体 結晶
+しょうか 硝化 term 細菌 窒素 アンモニア 微生物
+こうどう 香道 term 香り 香木 香炉
+いどう 医道 term 医学 医療 仁術 医師
+かし 瑕疵 term 目的物 契約 担保 欠陥
+てんせい 展性 term 金属 加工 延性
+けんせい 憲政 term 議会 政党 立憲 民主
+こうしん 庚申 term 暦 干支 十干
+せいこう 政綱 term 政党 選挙 党首
+こうしょう 鉱床 term 鉱山 鉱物 採掘 未開発
+せいかてん 製菓店 term 菓子 ケーキ 洋菓子
+ようせい 溶製 term 鋼 金属 合金 鋳造
+はいし 敗死 term 戦場 合戦 戦国
+はいし 胚子 term 植物 発生 受精
+ふせい 腐生 term 菌類 細菌 菌糸
+かせい 苛性 term 薬品 ソーダ アルカリ
+きゅうこう 旧稿 term 原稿 著者 執筆
+りこう 離港 term 船 客船 港湾 フェリー
+へんせい 変声 term 思春期 声帯 声変わり
+そうせい 相生 term 陰陽 五行
+たいしょ 退所 term 施設 事務所 入所
+そせい 塑性 term 材料 変形 弾性
+ちょうこう 長考 term 棋士 将棋 盤上 対局
+ようし 羊脂 term 油脂 化粧品 脂肪
+けいせい 傾城 term 絶世 美女 遊女
+るいらんのあやうき 累卵の危うき idiom
+こうしとなる 嚆矢となる idiom
+いきょくをつくす 委曲を尽くす idiom
+ひゃっかそうめい 百家争鳴 idiom
+きかおくべし 奇貨居くべし idiom
+まないたのこい まな板の鯉 idiom
+もんぜんじゃくらをはる 門前雀羅を張る idiom
+こけのいちねん 虚仮の一念 idiom
+こけのいちねんいわをもとおす 虚仮の一念岩をも通す idiom
+いばしんえん 意馬心猿 idiom
+しゅそりょうたん 首鼠両端 idiom
+はなをおられる 鼻を折られる idiom
+かんがんのいたり 汗顔の至り idiom
+いっせきにちょう 一石二鳥 idiom
+いちごいちえ 一期一会 idiom
+おんこちしん 温故知新 idiom
+しこうさくご 試行錯誤 idiom
+せっさたくま 切磋琢磨 idiom
+きしかいせい 起死回生 idiom
+ごりむちゅう 五里霧中 idiom
+いしのうえにもさんねん 石の上にも三年 idiom
+ねこにこばん 猫に小判 idiom
+いそがばまわれ 急がば回れ idiom
+えふしー FC latin
+けーびーえす KBS latin
+えすぴー SP latin
+あいしー IC latin
+えすえー SA latin
+けーえー KA latin
+ゆーえす US latin
+わうわう WOWOW latin
+ふぉーま FOMA latin
+ぴーしーげーむ PCゲーム latin
+ぶいがた V型 latin
+てぃーきゅう T級 latin
+おーえい OA latin
+でぃーぶいでぃー DVD latin
+あいおーてぃー IoT latin
+えすでぃー SD latin
+えるいーでぃー LED latin
+あーるえすえす RSS latin
+じぇいりーぐ Jリーグ latin
+えぬぴーおー NPO latin
+えぬじーおー NGO latin
+けーぴーあい KPI latin
+びーとぅーびー B2B latin
+びーとぅーしー B2C latin
+しーおーつー CO2 latin

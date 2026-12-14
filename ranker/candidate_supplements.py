@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Iterable
+from .repairs import matches, LEX, COUNTERS
 
 
 ABBREVIATION_SURFACES = {
@@ -61,7 +62,7 @@ _UNITS = {
 }
 _NUMERIC_SUFFIXES = {
     "ぱーせんと": "パーセント",
-    "ねんど": "年度",
+    **COUNTERS, "ねんど": "年度", "ねん": "年",
     "にん": "人",
     "にち": "日",
     "じ": "時",
@@ -89,6 +90,8 @@ def _parse_number_prefix(reading: str) -> tuple[int, int] | None:
         matched = True
         position += len(token)
         if token in _DIGITS:
+            if current is not None:
+                return None
             current = _DIGITS[token]
             continue
         unit = _UNITS[token]
@@ -124,6 +127,8 @@ def _kanji_number(value: int) -> str:
 
 
 def numeric_supplement_surfaces(reading: str) -> tuple[str, ...]:
+    if reading.endswith("よねん"):
+        reading = reading[:-3] + "よんねん"
     ordinal = reading.startswith("だい")
     number_reading = reading[2:] if ordinal else reading
     suffix = None
@@ -148,7 +153,8 @@ def numeric_supplement_surfaces(reading: str) -> tuple[str, ...]:
 
 
 def supplemental_surfaces(reading: str) -> tuple[str, ...]:
-    surfaces = list(WORD_SURFACES.get(reading, ()))
+    surfaces = [w for w,_,_ in matches(reading)]
+    surfaces.extend(WORD_SURFACES.get(reading, ()))
     surfaces.extend(PHRASE_SURFACES.get(reading, ()))
     abbreviation = ABBREVIATION_SURFACES.get(reading)
     if abbreviation:
@@ -177,6 +183,7 @@ def supplemental_surfaces(reading: str) -> tuple[str, ...]:
 def supplemental_prefix(reading: str) -> tuple[str, tuple[str, ...]] | None:
     """Return the longest repairable reading prefix and its surfaces."""
     sources: dict[str, tuple[str, ...]] = {
+        **{k:tuple(w for w,kind,_ in v if kind!="term") for k,v in LEX.items() if any(kind!="term" for _,kind,_ in v)},
         **WORD_SURFACES,
         **PHRASE_SURFACES,
     }

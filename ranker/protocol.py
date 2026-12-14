@@ -48,7 +48,7 @@ def loads_strict(payload: str) -> Any:
 def _string(value: Any, name: str, *, max_bytes: int = MAX_TEXT_BYTES) -> str:
     if not isinstance(value, str):
         raise ProtocolError(f"{name} must be a string")
-    if len(value.encode("utf-8")) > max_bytes:
+    if len(value) * 4 > max_bytes and len(value.encode("utf-8")) > max_bytes:
         raise ProtocolError(f"{name} is too large")
     return value
 

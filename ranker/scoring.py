@@ -71,7 +71,22 @@ _NATURAL_KANA_WORDS = {
     "しかも", "さらに", "むしろ", "おそらく", "たぶん", "きっと", "もちろん",
     "わざわざ", "せっかく", "うっかり", "ゆっくり", "はっきり", "どんどん",
     "だんだん", "そろそろ", "いちおう", "ひとまず",
+    "からは", "からの", "からも", "までは", "までの", "までも",
+    "とも", "ともに", "ほか", "ほかの", "ほかは",
+    "わがまま", "ふさわしい", "ふさわしく", "ふさわしかった",
+    "かける", "かけた", "かけて",
 }
+_PROTECTED_KANA_STEMS = (
+    "わがまま", "ふさわし", "わざわざ", "せっかく", "とりあえず",
+    "さすが", "ありがとう", "よろしく",
+)
+_PROTECTED_TRAILING_KANA_WORDS = {
+    "もの", "こと", "ため", "とき", "ところ", "よう", "わけ",
+    "はず", "まま", "ほう", "うち", "など",
+}
+_SYMBOL_ONLY_RE = re.compile(r"^[「」『』（）()［］\[\]【】〈〉《》〔〕、。,.・…！？!?]+$")
+_KANJI_NUMERAL_ONLY_RE = re.compile(r"^[〇零一二三四五六七八九十百千万億兆]+$")
+_TRAILING_PARTICLES = ("から", "まで", "には", "では", "とは", "へは", "にも", "でも", "とも", "に", "の", "は", "を", "が", "で", "と", "へ", "も")
 _FOREIGN_KATAKANA_RE = re.compile(
     r"(?:ー|ヴ|ティ|ディ|ファ|フィ|フェ|フォ|ウィ|ウェ|ウォ|シェ|ジェ|チェ|ツァ|ツィ|ツェ|ツォ|デュ|トゥ|グァ|クァ)"
 )
@@ -392,10 +407,23 @@ def should_protect_hiragana_mozc_top(
     if _HIRAGANA_RE.fullmatch(base):
         if base in _NATURAL_KANA_WORDS:
             return True
+        if any(base.startswith(stem) for stem in _PROTECTED_KANA_STEMS):
+            return True
         # 1-2 char hiragana at Mozc rank 1 (e.g. し, の, で, へ, に, が, を, も, や)
         # should never be replaced by a kanji homophone unless user-taught.
         if len(base) <= 2 and not is_likely_loanword_katakana(win):
             return True
+
+    # Case 1b: Trailing functional word in a phrase (e.g. 感心されられるもの -> 感心されられる者).
+    cand_diff, base_diff = extract_diff_span(win, base)
+    if (
+        base_diff
+        and cand_diff
+        and base_diff in _PROTECTED_TRAILING_KANA_WORDS
+        and base.endswith(base_diff)
+        and _CJK_RE.search(cand_diff)
+    ):
+        return True
 
     # Case 2: Following text starts with an auxiliary/conjunctive (e.g. ているの, ない, ます),
     # and Mozc rank 1 ends with a hiragana inflectional stem (e.g. 何し, 確認し) while the
@@ -405,7 +433,6 @@ def should_protect_hiragana_mozc_top(
             return True
 
     # Case 3: Compound kanji->hiragana degradation (e.g. 精度改善 -> 精度かいぜん).
-    cand_diff, base_diff = extract_diff_span(win, base)
     if (
         cand_diff
         and base_diff
@@ -418,6 +445,52 @@ def should_protect_hiragana_mozc_top(
     return False
 
 
+def should_protect_symbol_mozc_top(
+    winner_text: str,
+    mozc_top_text: str,
+    reading: str = "",
+) -> bool:
+    """Protect punctuation/bracket-only Mozc rank-1 segments from changing bracket style
+    (e.g. ``「`` -> ``『``, ``」`` -> ``』``), while still allowing same-symbol width
+    normalization (e.g. ``(`` -> ``（``, ``)`` -> ``）``).
+    """
+    if not winner_text or not mozc_top_text or winner_text == mozc_top_text:
+        return False
+    raw_base = str(mozc_top_text).strip()
+    raw_win = str(winner_text).strip()
+    if not raw_base or not raw_win:
+        return False
+    if not _SYMBOL_ONLY_RE.fullmatch(raw_base):
+        return False
+    # Same symbol after NFKC width normalization (e.g. '(' <-> '（') is allowed.
+    if unicodedata.normalize("NFKC", raw_base) == unicodedata.normalize("NFKC", raw_win):
+        return False
+    # Allow comma/period <-> Japanese punctuation equivalence.
+    if {raw_base, raw_win} in ({",", "、"}, {".", "。"}):
+        return False
+    return True
+
+
+def should_protect_katakana_mozc_top(
+    winner_text: str,
+    mozc_top_text: str,
+    reading: str = "",
+) -> bool:
+    """Protect Mozc rank-1 katakana loanword stems (e.g. ``サーバー`` -> kanji,
+    ``モデルの`` -> kanji) from being replaced by kanji homophones.
+    """
+    if not winner_text or not mozc_top_text or winner_text == mozc_top_text:
+        return False
+    cand_diff, base_diff = extract_diff_span(str(winner_text), str(mozc_top_text))
+    base_span = unicodedata.normalize("NFKC", base_diff if base_diff else str(mozc_top_text)).strip()
+    cand_span = unicodedata.normalize("NFKC", cand_diff if cand_diff else str(winner_text)).strip()
+    if not base_span or not cand_span:
+        return False
+    if not is_full_katakana(base_span) or not _CJK_RE.search(cand_span):
+        return False
+    return is_likely_loanword_katakana(base_span)
+
+
 _STRICT_NUMERIC_UNITS = (
     "パーセント", "％", "%", "年度", "万円", "億円", "兆円", "千円",
     "キロ", "メートル", "センチ", "ミリ", "グラム", "リットル", "トン",
@@ -426,42 +499,86 @@ _STRICT_NUMERIC_UNITS = (
 _DIGIT_PREFIX_RE = re.compile(r"^(?:第)?([0-9０-９,，.．]+)(.+)$")
 
 
+def _strip_trailing_particle(text: str) -> tuple[str, str]:
+    for p in _TRAILING_PARTICLES:
+        if len(text) > len(p) and text.endswith(p):
+            return text[: -len(p)], p
+    return text, ""
+
+
 def should_protect_numeric_mozc_top(
     winner_text: str,
     mozc_top_text: str,
     reading: str = "",
+    preceding_text: str = "",
+    following_text: str = "",
 ) -> bool:
     """Protect numeric/date/percentage/unit expressions at Mozc rank 1 from
     being corrupted into non-numeric homophones (e.g. ``5パーセント`` -> ``後パーセント``,
-    ``2026年度`` -> ``二千二十六年度`` is fine, ``5%`` -> ``後%`` is blocked).
+    ``五十`` -> ``5重``, ``センチメートル`` -> ``㎝``) or inconsistent mixed-numeral
+    dates (``8月`` + ``1日`` -> ``八月1日``).
 
-    Allows legitimate kanji-numeral <-> Arabic-numeral switches (``15日`` <-> ``十五日``)
-    and homophones without matching unit suffixes (``三時`` vs ``惨事``).
+    Allows standalone kanji-numeral <-> Arabic-numeral switches (``15日`` <-> ``十五日``)
+    when there is no conflicting adjacent Arabic-digit context, and homophones without
+    matching unit suffixes (``三時`` vs ``惨事``).
     """
     if not winner_text or not mozc_top_text or winner_text == mozc_top_text:
         return False
-    base = unicodedata.normalize("NFKC", str(mozc_top_text)).strip()
-    win = unicodedata.normalize("NFKC", str(winner_text)).strip()
+    raw_base = str(mozc_top_text).strip()
+    raw_win = str(winner_text).strip()
+    if not raw_base or not raw_win:
+        return False
+
+    # Case 0: Block CJK Compatibility unit ligatures (㎝, ㎞, ㎜, ㎏, ㎡, ㌫, etc.)
+    # replacing normal katakana/kanji unit surfaces (e.g. センチメートル -> ㎝).
+    if any(0x3300 <= ord(ch) <= 0x33FF for ch in raw_win) and not any(
+        0x3300 <= ord(ch) <= 0x33FF for ch in raw_base
+    ):
+        return True
+
+    base = unicodedata.normalize("NFKC", raw_base)
+    win = unicodedata.normalize("NFKC", raw_win)
     if not base or not win:
         return False
 
-    # Case 1: Mozc top has Arabic digits + unit/counter suffix (e.g. 5パーセント, 15日, 第5位)
+    # Case 0b: Protect pure multi-char Kanji numerals (e.g. 五十, 二十, 三十) from
+    # being corrupted into Arabic digit + non-numeral suffix (e.g. 五十 -> 5重).
+    if len(base) >= 2 and _KANJI_NUMERAL_ONLY_RE.fullmatch(base):
+        m_win = _DIGIT_PREFIX_RE.match(win)
+        if m_win and m_win.group(2) and not _KANJI_NUMERAL_ONLY_RE.fullmatch(m_win.group(2)):
+            return True
+
+    # Case 1: Mozc top has Arabic digits + unit/counter suffix (e.g. 5パーセント, 15日, 8月, 9月に, 第5位)
     # and the winner keeps the EXACT same suffix while corrupting the digits into non-numeric text
     # (e.g. 5パーセント -> 後パーセント, 15日 -> 銃五日).
     match = _DIGIT_PREFIX_RE.match(base)
     if match:
-        suffix = match.group(2)
-        if any(suffix.startswith(u) for u in _STRICT_NUMERIC_UNITS) or suffix in _NUMERIC_COUNTER_SUFFIXES:
-            # Allow switching between Arabic and Kanji numerals with the same suffix.
-            if win.endswith(suffix):
-                win_prefix = win[: len(win) - len(suffix)]
+        raw_suffix = match.group(2)
+        suffix_core, _ = _strip_trailing_particle(raw_suffix)
+        is_numeric_unit = (
+            any(raw_suffix.startswith(u) for u in _STRICT_NUMERIC_UNITS)
+            or raw_suffix in _NUMERIC_COUNTER_SUFFIXES
+            or suffix_core in _NUMERIC_COUNTER_SUFFIXES
+        )
+        if is_numeric_unit:
+            if win.endswith(raw_suffix):
+                win_prefix = win[: len(win) - len(raw_suffix)]
                 if win_prefix.startswith("第"):
                     win_prefix = win_prefix[1:]
                 if not win_prefix or not all(
                     ch in _NUMERIC_SURFACE_CHARS or ch in ",." for ch in win_prefix
                 ):
                     return True
-            elif any(suffix.startswith(u) for u in _STRICT_NUMERIC_UNITS):
+                # If winner downgrades Arabic digits to Kanji numerals while adjacent
+                # context uses Arabic digits (e.g. 8月 + 1日 -> 八月1日, 2005年 + 9月に -> 2005年九月に),
+                # keep Mozc's consistent Arabic numeral.
+                if _KANJI_NUMERAL_ONLY_RE.fullmatch(win_prefix):
+                    near_ctx = unicodedata.normalize(
+                        "NFKC", f"{str(preceding_text)[-8:]}{str(following_text)[:8]}"
+                    )
+                    if any("0" <= ch <= "9" for ch in near_ctx):
+                        return True
+            elif any(raw_suffix.startswith(u) for u in _STRICT_NUMERIC_UNITS):
                 # Strict unit suffix (パーセント/年度/万円/GB/ms...) at Mozc #1 should never
                 # lose its numeric value completely.
                 if not any(ch in _NUMERIC_SURFACE_CHARS for ch in win):
@@ -541,32 +658,37 @@ def reading_identity_penalty(
     return READING_IDENTITY_PENALTY
 
 
+_MULTISLOT_RIGHT_FRAMES = (
+    ("飴を", ("なめ", "舐め")),
+    ("鼻を", ("かん", "噛ん", "かむ", "擤")),
+    ("花を", ("摘", "つむ", "つん")),
+    ("橋を", ("渡", "わた")),
+    ("箸で", ("食べ", "たべ", "つま", "掴", "つか")),
+)
+_MULTISLOT_LEFT_FRAMES = (
+    (("講義に", "授業に", "決定に", "判決に", "処分に", "措置に"), "抗議"),
+    (("飴を", "キャンディーを"), "なめ"),
+    (("鼻を",), "かん"),
+    (("陰謀を", "反乱を", "謀反を"), "謀"),
+    (("体重を", "重量を", "分量を", "重さを"), "量"),
+    (("距離を", "長さを", "幅を", "高さを"), "測"),
+    (("時間を", "時刻を", "タイムを"), "計"),
+)
+_MULTISLOT_TRIGGER_CHARS = frozenset("昨飴鼻花橋箸抗なかも量測計謀か")
+
+
 def multislot_collocation_bonus(prefix: str, suffix: str, text: str) -> float:
     """Adjust model scores for a small set of local noun and verb collocations."""
-    right_frames = (
-        ("飴を", ("なめ", "舐め")),
-        ("鼻を", ("かん", "噛ん", "かむ", "擤")),
-        ("花を", ("摘", "つむ", "つん")),
-        ("橋を", ("渡", "わた")),
-        ("箸で", ("食べ", "たべ", "つま", "掴", "つか")),
-    )
-    left_frames = (
-        (("講義に", "授業に", "決定に", "判決に", "処分に", "措置に"), "抗議"),
-        (("飴を", "キャンディーを"), "なめ"),
-        (("鼻を",), "かん"),
-        (("陰謀を", "反乱を", "謀反を"), "謀"),
-        (("体重を", "重量を", "分量を", "重さを"), "量"),
-        (("距離を", "長さを", "幅を", "高さを"), "測"),
-        (("時間を", "時刻を", "タイムを"), "計"),
-    )
+    if not text or not any(ch in _MULTISLOT_TRIGGER_CHARS for ch in text):
+        return 0.0
     if text == "昨日" and (not prefix or prefix.endswith(("。", "！", "？", "\n"))) and (
         suffix.startswith(("、", "，")) and suffix.endswith(("た", "ます", "です"))
     ):
         return 0.60
-    for noun, verbs in right_frames:
+    for noun, verbs in _MULTISLOT_RIGHT_FRAMES:
         if noun in text and (text.split(noun, 1)[1] + suffix).startswith(verbs):
             return 0.60
-    for nouns, verb in left_frames:
+    for nouns, verb in _MULTISLOT_LEFT_FRAMES:
         if (text.startswith(verb) and prefix.endswith(nouns)) or any(
             noun + verb in text for noun in nouns
         ):
@@ -1083,6 +1205,9 @@ def modeless_width_adjustment(
     if not modeless_halfwidth or not candidate_text or not alternatives:
         return 0.0
     text = str(candidate_text)
+    is_full = is_fullwidth_ascii_or_digits(text)
+    if not is_full and not any(is_fullwidth_ascii_or_digits(alt) for alt in alternatives):
+        return 0.0
     norm = unicodedata.normalize("NFKC", text)
 
     # Respect explicit fullwidth overrides from custom_instruction

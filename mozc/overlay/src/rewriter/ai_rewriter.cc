@@ -134,7 +134,7 @@ class LiveRankWorker {
 
 constexpr size_t kMaxAiCandidateSurfaceLimit = 20;
 constexpr size_t kNormalCandidateSurfaceLimit = 9;
-constexpr size_t kSupplementalCandidateSurfaceLimit = 1;
+constexpr size_t kSupplementalCandidateSurfaceLimit = 4;
 constexpr size_t kMinInternalPhraseContextChars = 4;
 constexpr double kBatchHighConfidence = 0.65;
 constexpr double kRetryMinimumConfidence = 0.55;
@@ -530,7 +530,7 @@ size_t ParseSpokenJapaneseInt(absl::string_view text, int64_t* value,
 // "せんにひゃくえん" -> "1200円", "にせんえん" -> "2000円",
 // "れいてんごびょう" -> "0.5秒").
 bool MatchSpokenNumeralUnit(absl::string_view reading, size_t* matched_bytes,
-                            std::string* formatted_surface) {
+                            std::string* formatted_surface, bool prefix_only = false) {
   size_t pos = 0;
   std::string prefix_out;
   bool has_prefix = false;
@@ -597,6 +597,12 @@ bool MatchSpokenNumeralUnit(absl::string_view reading, size_t* matched_bytes,
   }
 
   const absl::string_view rest = reading.substr(pos);
+  if (!has_prefix && !has_decimal && int_val >= 10 && int_val % 10 == 0 &&
+      StartsWithToken(rest, "よねん")) {
+    *matched_bytes = pos + strlen("よねん");
+    *formatted_surface = std::to_string(int_val + 4) + "年";
+    return true;
+  }
 
   // Special case: clock time "Xじ[Yふん/ぷん|はん]" (e.g. "ごごにじさんじゅっぷん"
   // -> "午後2時30分", "くじさんじゅっぷん" -> "9時30分").
@@ -641,10 +647,36 @@ bool MatchSpokenNumeralUnit(absl::string_view reading, size_t* matched_bytes,
     const char* reading;
     const char* surface;
     bool require_compound_or_prefix;
+    bool full_span_only = false;
   };
   static constexpr UnitSpec kUnits[] = {
       {"ぱーせんと", "%", false},
       {"ねんど", "年度", false},
+      // BEGIN COUNTERS
+      {"さくひん", "作品", true, true},
+      {"しゅうねん", "周年", true, true},
+      {"まいめ", "枚目", true, true},
+      {"まい", "枚", true, true},
+      {"だい", "台", true, true},
+      {"かい", "回", true, true},
+      {"びっと", "ビット", true, true},
+      {"せいき", "世紀", true, true},
+      {"さい", "歳", true, true},
+      {"めい", "名", true, true},
+      {"けん", "件", true, true},
+      {"ごう", "号", true, true},
+      {"びん", "便", true, true},
+      {"せき", "隻", true, true},
+      {"ねんかん", "年間", true, true},
+      {"ねんせい", "年生", true, true},
+      {"あんだ", "安打", true, true},
+      {"きとう", "気筒", true, true},
+      {"おくたん", "オクタン", true, true},
+      {"せんちめーとる", "cm", true, true},
+      {"きろめーとる", "キロメートル", true, true},
+      {"まんにん", "万人", true, true},
+      {"まんこ", "万個", true, true},
+      // END COUNTERS
       {"めーとる", "メートル", false},
       {"えん", "円", true},
       {"びょう", "秒", true},
@@ -661,6 +693,7 @@ bool MatchSpokenNumeralUnit(absl::string_view reading, size_t* matched_bytes,
   };
 
   for (const UnitSpec& u : kUnits) {
+    if (prefix_only && u.full_span_only) continue;
     const absl::string_view uk(u.reading);
     if (!StartsWithToken(rest, uk)) continue;
     // Guard against ordinary homophones like "いちえん" / "ごふん" / "いちじ":
@@ -683,9 +716,240 @@ bool MatchSpokenNumeralUnit(absl::string_view reading, size_t* matched_bytes,
   return false;
 }
 
+// BEGIN GENERATED REPAIRS
+bool RelevantAddition(absl::string_view reading, absl::string_view value,
+                      absl::string_view left) {
+  if (left.size() > 48) left.remove_prefix(left.size() - 48);
+  if (StartsWithToken(reading, "ひかくせいさく") && StartsWithToken(value, "非核政策")) return left.find("核") != absl::string_view::npos || left.find("軍縮") != absl::string_view::npos || left.find("平和") != absl::string_view::npos;
+  if (StartsWithToken(reading, "せいさんしゃ") && StartsWithToken(value, "清算者")) return left.find("法人") != absl::string_view::npos || left.find("破産") != absl::string_view::npos || left.find("解散") != absl::string_view::npos || left.find("債務") != absl::string_view::npos;
+  if (StartsWithToken(reading, "かんごし") && StartsWithToken(value, "漢語史")) return left.find("言語") != absl::string_view::npos || left.find("日本語") != absl::string_view::npos || left.find("国語") != absl::string_view::npos || left.find("語彙") != absl::string_view::npos;
+  if (StartsWithToken(reading, "こうせいし") && StartsWithToken(value, "校正紙")) return left.find("印刷") != absl::string_view::npos || left.find("編集") != absl::string_view::npos || left.find("出版") != absl::string_view::npos || left.find("原稿") != absl::string_view::npos;
+  if (StartsWithToken(reading, "はっこうしょ") && StartsWithToken(value, "発行所")) return left.find("出版") != absl::string_view::npos || left.find("書籍") != absl::string_view::npos || left.find("雑誌") != absl::string_view::npos || left.find("印刷") != absl::string_view::npos;
+  if (StartsWithToken(reading, "かんき") && StartsWithToken(value, "刊記")) return left.find("書誌") != absl::string_view::npos || left.find("奥付") != absl::string_view::npos || left.find("出版") != absl::string_view::npos || left.find("古書") != absl::string_view::npos;
+  if (StartsWithToken(reading, "かんき") && StartsWithToken(value, "官紀")) return left.find("公務員") != absl::string_view::npos || left.find("行政") != absl::string_view::npos || left.find("官僚") != absl::string_view::npos || left.find("官庁") != absl::string_view::npos;
+  if (StartsWithToken(reading, "ていせい") && StartsWithToken(value, "低声")) return left.find("耳元") != absl::string_view::npos || left.find("囁") != absl::string_view::npos || left.find("声量") != absl::string_view::npos;
+  if (StartsWithToken(reading, "せんこう") && StartsWithToken(value, "旋光")) return left.find("糖液") != absl::string_view::npos || left.find("偏光") != absl::string_view::npos || left.find("光学") != absl::string_view::npos || left.find("溶液") != absl::string_view::npos;
+  if (StartsWithToken(reading, "せんこう") && StartsWithToken(value, "閃光")) return left.find("雷") != absl::string_view::npos || left.find("稲妻") != absl::string_view::npos || left.find("爆発") != absl::string_view::npos || left.find("眩") != absl::string_view::npos || left.find("火花") != absl::string_view::npos;
+  if (StartsWithToken(reading, "こうか") && StartsWithToken(value, "香火")) return left.find("寺院") != absl::string_view::npos || left.find("祈り") != absl::string_view::npos || left.find("仏壇") != absl::string_view::npos || left.find("供養") != absl::string_view::npos;
+  if (StartsWithToken(reading, "こうか") && StartsWithToken(value, "口禍")) return left.find("失言") != absl::string_view::npos || left.find("発言") != absl::string_view::npos || left.find("舌禍") != absl::string_view::npos;
+  if (StartsWithToken(reading, "こうか") && StartsWithToken(value, "降下")) return left.find("高度") != absl::string_view::npos || left.find("飛行") != absl::string_view::npos || left.find("着陸") != absl::string_view::npos || left.find("気圧") != absl::string_view::npos;
+  if (StartsWithToken(reading, "させい") && StartsWithToken(value, "嗄声")) return left.find("喉") != absl::string_view::npos || left.find("声帯") != absl::string_view::npos || left.find("発声") != absl::string_view::npos;
+  if (StartsWithToken(reading, "そうこうしゃ") && StartsWithToken(value, "走行車")) return left.find("道路") != absl::string_view::npos || left.find("高速") != absl::string_view::npos || left.find("自動車") != absl::string_view::npos || left.find("走行") != absl::string_view::npos;
+  if (StartsWithToken(reading, "けんしょう") && StartsWithToken(value, "兼掌")) return left.find("部署") != absl::string_view::npos || left.find("職務") != absl::string_view::npos || left.find("兼任") != absl::string_view::npos;
+  if (StartsWithToken(reading, "きかん") && StartsWithToken(value, "汽缶")) return left.find("蒸気") != absl::string_view::npos || left.find("ボイラ") != absl::string_view::npos;
+  if (StartsWithToken(reading, "きかん") && StartsWithToken(value, "気管")) return left.find("呼吸") != absl::string_view::npos || left.find("肺") != absl::string_view::npos || left.find("気道") != absl::string_view::npos || left.find("咳") != absl::string_view::npos;
+  if (StartsWithToken(reading, "しょうか") && StartsWithToken(value, "昇華")) return left.find("固体") != absl::string_view::npos || left.find("液体") != absl::string_view::npos || left.find("気体") != absl::string_view::npos || left.find("結晶") != absl::string_view::npos;
+  if (StartsWithToken(reading, "しょうか") && StartsWithToken(value, "硝化")) return left.find("細菌") != absl::string_view::npos || left.find("窒素") != absl::string_view::npos || left.find("アンモニア") != absl::string_view::npos || left.find("微生物") != absl::string_view::npos;
+  if (StartsWithToken(reading, "こうどう") && StartsWithToken(value, "香道")) return left.find("香り") != absl::string_view::npos || left.find("香木") != absl::string_view::npos || left.find("香炉") != absl::string_view::npos;
+  if (StartsWithToken(reading, "いどう") && StartsWithToken(value, "医道")) return left.find("医学") != absl::string_view::npos || left.find("医療") != absl::string_view::npos || left.find("仁術") != absl::string_view::npos || left.find("医師") != absl::string_view::npos;
+  if (StartsWithToken(reading, "かし") && StartsWithToken(value, "瑕疵")) return left.find("目的物") != absl::string_view::npos || left.find("契約") != absl::string_view::npos || left.find("担保") != absl::string_view::npos || left.find("欠陥") != absl::string_view::npos;
+  if (StartsWithToken(reading, "てんせい") && StartsWithToken(value, "展性")) return left.find("金属") != absl::string_view::npos || left.find("加工") != absl::string_view::npos || left.find("延性") != absl::string_view::npos;
+  if (StartsWithToken(reading, "けんせい") && StartsWithToken(value, "憲政")) return left.find("議会") != absl::string_view::npos || left.find("政党") != absl::string_view::npos || left.find("立憲") != absl::string_view::npos || left.find("民主") != absl::string_view::npos;
+  if (StartsWithToken(reading, "こうしん") && StartsWithToken(value, "庚申")) return left.find("暦") != absl::string_view::npos || left.find("干支") != absl::string_view::npos || left.find("十干") != absl::string_view::npos;
+  if (StartsWithToken(reading, "せいこう") && StartsWithToken(value, "政綱")) return left.find("政党") != absl::string_view::npos || left.find("選挙") != absl::string_view::npos || left.find("党首") != absl::string_view::npos;
+  if (StartsWithToken(reading, "こうしょう") && StartsWithToken(value, "鉱床")) return left.find("鉱山") != absl::string_view::npos || left.find("鉱物") != absl::string_view::npos || left.find("採掘") != absl::string_view::npos || left.find("未開発") != absl::string_view::npos;
+  if (StartsWithToken(reading, "せいかてん") && StartsWithToken(value, "製菓店")) return left.find("菓子") != absl::string_view::npos || left.find("ケーキ") != absl::string_view::npos || left.find("洋菓子") != absl::string_view::npos;
+  if (StartsWithToken(reading, "ようせい") && StartsWithToken(value, "溶製")) return left.find("鋼") != absl::string_view::npos || left.find("金属") != absl::string_view::npos || left.find("合金") != absl::string_view::npos || left.find("鋳造") != absl::string_view::npos;
+  if (StartsWithToken(reading, "はいし") && StartsWithToken(value, "敗死")) return left.find("戦場") != absl::string_view::npos || left.find("合戦") != absl::string_view::npos || left.find("戦国") != absl::string_view::npos;
+  if (StartsWithToken(reading, "はいし") && StartsWithToken(value, "胚子")) return left.find("植物") != absl::string_view::npos || left.find("発生") != absl::string_view::npos || left.find("受精") != absl::string_view::npos;
+  if (StartsWithToken(reading, "ふせい") && StartsWithToken(value, "腐生")) return left.find("菌類") != absl::string_view::npos || left.find("細菌") != absl::string_view::npos || left.find("菌糸") != absl::string_view::npos;
+  if (StartsWithToken(reading, "かせい") && StartsWithToken(value, "苛性")) return left.find("薬品") != absl::string_view::npos || left.find("ソーダ") != absl::string_view::npos || left.find("アルカリ") != absl::string_view::npos;
+  if (StartsWithToken(reading, "きゅうこう") && StartsWithToken(value, "旧稿")) return left.find("原稿") != absl::string_view::npos || left.find("著者") != absl::string_view::npos || left.find("執筆") != absl::string_view::npos;
+  if (StartsWithToken(reading, "りこう") && StartsWithToken(value, "離港")) return left.find("船") != absl::string_view::npos || left.find("客船") != absl::string_view::npos || left.find("港湾") != absl::string_view::npos || left.find("フェリー") != absl::string_view::npos;
+  if (StartsWithToken(reading, "へんせい") && StartsWithToken(value, "変声")) return left.find("思春期") != absl::string_view::npos || left.find("声帯") != absl::string_view::npos || left.find("声変わり") != absl::string_view::npos;
+  if (StartsWithToken(reading, "そうせい") && StartsWithToken(value, "相生")) return left.find("陰陽") != absl::string_view::npos || left.find("五行") != absl::string_view::npos;
+  if (StartsWithToken(reading, "たいしょ") && StartsWithToken(value, "退所")) return left.find("施設") != absl::string_view::npos || left.find("事務所") != absl::string_view::npos || left.find("入所") != absl::string_view::npos;
+  if (StartsWithToken(reading, "そせい") && StartsWithToken(value, "塑性")) return left.find("材料") != absl::string_view::npos || left.find("変形") != absl::string_view::npos || left.find("弾性") != absl::string_view::npos;
+  if (StartsWithToken(reading, "ちょうこう") && StartsWithToken(value, "長考")) return left.find("棋士") != absl::string_view::npos || left.find("将棋") != absl::string_view::npos || left.find("盤上") != absl::string_view::npos || left.find("対局") != absl::string_view::npos;
+  if (StartsWithToken(reading, "ようし") && StartsWithToken(value, "羊脂")) return left.find("油脂") != absl::string_view::npos || left.find("化粧品") != absl::string_view::npos || left.find("脂肪") != absl::string_view::npos;
+  if (StartsWithToken(reading, "けいせい") && StartsWithToken(value, "傾城")) return left.find("絶世") != absl::string_view::npos || left.find("美女") != absl::string_view::npos || left.find("遊女") != absl::string_view::npos;
+  return true;
+}
+
+bool RepairTail(absl::string_view tail) {
+  static constexpr const char* tails[] = {"", "の", "を", "が", "に", "は", "で", "と", "へ", "も", "まで", "から", "には", "では", "までに", "より", "からの", "への"};
+  for (const auto* t : tails) if (tail == t) return true;
+  return false;
+}
+
+std::vector<std::string> RepairWords(absl::string_view reading, bool merge) {
+  struct Word { const char* key; const char* value; bool join; };
+  static constexpr Word words[] = {
+    {"えぬえいちけー", "NHK", true},
+    {"えぬえっちけー", "NHK", true},
+    {"えぬてぃーてぃー", "NTT", true},
+    {"じぇいあーる", "JR", true},
+    {"じぇーあーる", "JR", true},
+    {"びーびーしー", "BBC", true},
+    {"しーえぬえぬ", "CNN", true},
+    {"でぃーえぬえー", "DNA", true},
+    {"あーるえぬえー", "RNA", true},
+    {"ぴーしー", "PC", true},
+    {"おーえす", "OS", true},
+    {"えすでぃーじーず", "SDGs", true},
+    {"えいちてぃーてぃーぴー", "HTTP", true},
+    {"えいちてぃーてぃーぴーえす", "HTTPS", true},
+    {"じーぴーえす", "GPS", true},
+    {"えすえすでぃー", "SSD", true},
+    {"えいちでぃーでぃー", "HDD", true},
+    {"えいちでぃーえむあい", "HDMI", true},
+    {"じーぴーてぃー", "GPT", true},
+    {"えるえるえむ", "LLM", true},
+    {"しーえすぶい", "CSV", true},
+    {"きゅーあーるこーど", "QRコード", true},
+    {"えっくすせん", "X線", true},
+    {"いいんかいふくしゅせき", "委員会副主席", true},
+    {"いいんかいふくいいんちょう", "委員会副委員長", true},
+    {"ふくいいんちょう", "副委員長", true},
+    {"ふくしゅせき", "副主席", true},
+    {"ぶっさんてん", "物産展", true},
+    {"ぶっさんてんとう", "物産展等", true},
+    {"ゆうしゃくしゃ", "有爵者", true},
+    {"はーどるきょうそう", "ハードル競走", true},
+    {"きんせいたい", "禁制帯", true},
+    {"かかりうけ", "係り受け", true},
+    {"きのうてきざんきりょう", "機能的残気量", true},
+    {"じゅんこうどうか", "順行同化", true},
+    {"ぎゃっこうどうか", "逆行同化", true},
+    {"ひかくせいさく", "非核政策", false},
+    {"せいさんしゃ", "清算者", false},
+    {"かんごし", "漢語史", false},
+    {"こうせいし", "校正紙", false},
+    {"はっこうしょ", "発行所", false},
+    {"かんき", "刊記", false},
+    {"かんき", "官紀", false},
+    {"ていせい", "低声", false},
+    {"せんこう", "旋光", false},
+    {"せんこう", "閃光", false},
+    {"こうか", "香火", false},
+    {"こうか", "口禍", false},
+    {"こうか", "降下", false},
+    {"させい", "嗄声", false},
+    {"そうこうしゃ", "走行車", false},
+    {"けんしょう", "兼掌", false},
+    {"きかん", "汽缶", false},
+    {"きかん", "気管", false},
+    {"しょうか", "昇華", false},
+    {"しょうか", "硝化", false},
+    {"こうどう", "香道", false},
+    {"いどう", "医道", false},
+    {"かし", "瑕疵", false},
+    {"てんせい", "展性", false},
+    {"けんせい", "憲政", false},
+    {"こうしん", "庚申", false},
+    {"せいこう", "政綱", false},
+    {"こうしょう", "鉱床", false},
+    {"せいかてん", "製菓店", false},
+    {"ようせい", "溶製", false},
+    {"はいし", "敗死", false},
+    {"はいし", "胚子", false},
+    {"ふせい", "腐生", false},
+    {"かせい", "苛性", false},
+    {"きゅうこう", "旧稿", false},
+    {"りこう", "離港", false},
+    {"へんせい", "変声", false},
+    {"そうせい", "相生", false},
+    {"たいしょ", "退所", false},
+    {"そせい", "塑性", false},
+    {"ちょうこう", "長考", false},
+    {"ようし", "羊脂", false},
+    {"けいせい", "傾城", false},
+    {"るいらんのあやうき", "累卵の危うき", true},
+    {"こうしとなる", "嚆矢となる", true},
+    {"いきょくをつくす", "委曲を尽くす", true},
+    {"ひゃっかそうめい", "百家争鳴", true},
+    {"きかおくべし", "奇貨居くべし", true},
+    {"まないたのこい", "まな板の鯉", true},
+    {"もんぜんじゃくらをはる", "門前雀羅を張る", true},
+    {"こけのいちねん", "虚仮の一念", true},
+    {"こけのいちねんいわをもとおす", "虚仮の一念岩をも通す", true},
+    {"いばしんえん", "意馬心猿", true},
+    {"しゅそりょうたん", "首鼠両端", true},
+    {"はなをおられる", "鼻を折られる", true},
+    {"かんがんのいたり", "汗顔の至り", true},
+    {"いっせきにちょう", "一石二鳥", true},
+    {"いちごいちえ", "一期一会", true},
+    {"おんこちしん", "温故知新", true},
+    {"しこうさくご", "試行錯誤", true},
+    {"せっさたくま", "切磋琢磨", true},
+    {"きしかいせい", "起死回生", true},
+    {"ごりむちゅう", "五里霧中", true},
+    {"いしのうえにもさんねん", "石の上にも三年", true},
+    {"ねこにこばん", "猫に小判", true},
+    {"いそがばまわれ", "急がば回れ", true},
+    {"えふしー", "FC", true},
+    {"けーびーえす", "KBS", true},
+    {"えすぴー", "SP", true},
+    {"あいしー", "IC", true},
+    {"えすえー", "SA", true},
+    {"けーえー", "KA", true},
+    {"ゆーえす", "US", true},
+    {"わうわう", "WOWOW", true},
+    {"ふぉーま", "FOMA", true},
+    {"ぴーしーげーむ", "PCゲーム", true},
+    {"ぶいがた", "V型", true},
+    {"てぃーきゅう", "T級", true},
+    {"おーえい", "OA", true},
+    {"でぃーぶいでぃー", "DVD", true},
+    {"あいおーてぃー", "IoT", true},
+    {"えすでぃー", "SD", true},
+    {"えるいーでぃー", "LED", true},
+    {"あーるえすえす", "RSS", true},
+    {"じぇいりーぐ", "Jリーグ", true},
+    {"えぬぴーおー", "NPO", true},
+    {"えぬじーおー", "NGO", true},
+    {"けーぴーあい", "KPI", true},
+    {"びーとぅーびー", "B2B", true},
+    {"びーとぅーしー", "B2C", true},
+    {"しーおーつー", "CO2", true},
+    {"えっくすぜろ", "X0", true},
+    {"えっくすわん", "X1", true},
+    {"えっくすつー", "X2", true},
+    {"えっくすすりー", "X3", true},
+    {"えっくすふぉー", "X4", true},
+    {"えっくすふぁいぶ", "X5", true},
+    {"えっくすしっくす", "X6", true},
+    {"えっくすせぶん", "X7", true},
+    {"えっくすえいと", "X8", true},
+    {"えっくすないん", "X9", true},
+    {"えーすりー", "A3", true},
+    {"えーふぉー", "A4", true},
+    {"えーふぁいぶ", "A5", true},
+    {"あいふぉんぜろ", "iPhone0", true},
+    {"あいふぉんわん", "iPhone1", true},
+    {"あいふぉんつー", "iPhone2", true},
+    {"あいふぉんすりー", "iPhone3", true},
+    {"あいふぉんふぉー", "iPhone4", true},
+    {"あいふぉんふぁいぶ", "iPhone5", true},
+    {"あいふぉんしっくす", "iPhone6", true},
+    {"あいふぉんせぶん", "iPhone7", true},
+    {"あいふぉんえいと", "iPhone8", true},
+    {"あいふぉんないん", "iPhone9", true},
+    {"ぴくせるぜろ", "Pixel0", true},
+    {"ぴくせるわん", "Pixel1", true},
+    {"ぴくせるつー", "Pixel2", true},
+    {"ぴくせるすりー", "Pixel3", true},
+    {"ぴくせるふぉー", "Pixel4", true},
+    {"ぴくせるふぁいぶ", "Pixel5", true},
+    {"ぴくせるしっくす", "Pixel6", true},
+    {"ぴくせるせぶん", "Pixel7", true},
+    {"ぴくせるえいと", "Pixel8", true},
+    {"ぴくせるないん", "Pixel9", true},
+  };
+  std::vector<std::string> found;
+  for (const auto& w : words) {
+    if (merge && !w.join) continue;
+    const absl::string_view k(w.key);
+    if (!StartsWithToken(reading, k)) continue;
+    const auto tail = reading.substr(k.size());
+    if (RepairTail(tail)) found.emplace_back(std::string(w.value) + std::string(tail));
+  }
+  return found;
+}
+// END GENERATED REPAIRS
 std::vector<std::string> SupplementalSurfacesForReading(
     absl::string_view reading) {
-  std::vector<std::string> result;
+  auto result = RepairWords(reading, false);
   size_t longest_bytes = 0;
   std::string selected_surface;
   for (const SupplementalSurfaceSpec& spec : SupplementalSurfaceSpecs()) {
@@ -706,20 +970,9 @@ std::vector<std::string> SupplementalSurfacesForReading(
   }
   if (longest_bytes > 0) {
     // Only emit a supplemental candidate if the remaining suffix is empty or a
-    // short trailing particle (<= 3 bytes / 1 kana char, e.g. の/を/が/に/は/で/と/へ/も).
+    // known trailing particle.
     const absl::string_view tail = reading.substr(longest_bytes);
-    bool valid_tail = tail.empty();
-    if (!valid_tail) {
-      static const char* const kTrailingParticles[] = {
-          "の", "を", "が", "に", "は", "で", "と", "へ", "も",
-      };
-      for (const char* particle : kTrailingParticles) {
-        if (tail == particle) {
-          valid_tail = true;
-          break;
-        }
-      }
-    }
+    const bool valid_tail = RepairTail(tail);
     if (valid_tail) {
       result.emplace_back(std::move(selected_surface));
       result.back().append(tail.data(), tail.size());
@@ -739,7 +992,7 @@ size_t SupplementalPrefixChars(absl::string_view reading) {
   }
   size_t num_bytes = 0;
   std::string num_surface;
-  if (MatchSpokenNumeralUnit(reading, &num_bytes, &num_surface)) {
+  if (MatchSpokenNumeralUnit(reading, &num_bytes, &num_surface, true)) {
     longest_bytes = std::max(longest_bytes, num_bytes);
   }
   if (longest_bytes == 0) return 0;
@@ -768,12 +1021,13 @@ bool HasSupplementalSegment(const Segments& segments) {
   return false;
 }
 
-void AddSupplementalCandidates(converter::Segment* segment) {
+void AddSupplementalCandidates(converter::Segment* segment, absl::string_view left) {
   if (segment == nullptr || segment->candidates_size() == 0) return;
   const std::vector<std::string> supplements =
       SupplementalSurfacesForReading(segment->key());
   for (const std::string& value : supplements) {
-    if (SegmentContainsSurface(*segment, value)) continue;
+    if (SegmentContainsSurface(*segment, value) ||
+        !RelevantAddition(segment->key(), value, left)) continue;
     converter::Candidate* candidate = segment->add_candidate();
     *candidate = segment->candidate(0);
     candidate->key = std::string(segment->key());
@@ -964,6 +1218,7 @@ std::vector<size_t> SelectDistinctCandidateSurfaces(
   selected.reserve(kMaxAiCandidateSurfaceLimit);
   supplemental.reserve(kSupplementalCandidateSurfaceLimit);
   surfaces.reserve(kMaxAiCandidateSurfaceLimit);
+  const auto repairs = RepairWords(segment.key(), false);
   for (size_t i = 0; i < segment.candidates_size(); ++i) {
     if (IsNoisyRewriterCandidateForAi(segment, i)) {
       continue;
@@ -972,8 +1227,8 @@ std::vector<size_t> SelectDistinctCandidateSurfaces(
     if (std::find(surfaces.begin(), surfaces.end(), value) != surfaces.end()) {
       continue;
     }
-    if (segment.candidate(i).attributes &
-        converter::Attribute::SUPPLEMENTAL_MODEL) {
+    if ((segment.candidate(i).attributes & converter::Attribute::SUPPLEMENTAL_MODEL) ||
+        (i >= 8 && std::find(repairs.begin(), repairs.end(), value) != repairs.end())) {
       supplemental.push_back(i);
       continue;
     }
@@ -1532,10 +1787,39 @@ AiRewriter::CheckResizeSegmentsRequest(const ConversionRequest& request,
     return std::nullopt;
   }
   const size_t count = segments.conversion_segments_size();
-  if (count == 0 || count > 12 || dictionary_ == nullptr) {
+  if (count == 0 || count > 32 || dictionary_ == nullptr) {
     return std::nullopt;
   }
 
+  // Search bounded, complete spans first. Never consume a committed/user choice.
+  for (size_t i = 0; i < count; ++i) {
+    std::string span;
+    size_t best = 0;
+    for (size_t j = i; j < count && j < i + 6; ++j) {
+      const auto& seg = segments.conversion_segment(j);
+      if (seg.segment_type() != converter::Segment::FREE ||
+          !IsRerankableSegment(seg)) break;
+      span.append(seg.key());
+      if (Util::CharsLen(span) > 32) break;
+      if (i == j) continue;
+      size_t bytes = 0;
+      std::string value;
+      // Do not spend the one resize on a particle after a word or a
+      // number already available as a single candidate.
+      const auto& first = segments.conversion_segment(i);
+      const auto suffix = absl::string_view(span).substr(first.key().size());
+      if (RepairTail(suffix) && !SupplementalSurfacesForReading(first.key()).empty()) continue;
+      if (!RepairWords(span, true).empty() ||
+          (MatchSpokenNumeralUnit(span, &bytes, &value) && RepairTail(absl::string_view(span).substr(bytes)))) {
+        best = Util::CharsLen(span);
+      }
+    }
+    if (best) {
+      ResizeSegmentsRequest resize = {.segment_index = i};
+      resize.segment_sizes[0] = static_cast<uint8_t>(best);
+      return resize;
+    }
+  }
   // Boundary repair used to issue a separate AI request before the final
   // rerank.  That made one Space operation pay for multiple synchronous model
   // calls.  Keep deterministic supplemental-prefix resizing below, but leave
@@ -1544,7 +1828,9 @@ AiRewriter::CheckResizeSegmentsRequest(const ConversionRequest& request,
   for (size_t seg_idx = 0; seg_idx < count; ++seg_idx) {
     std::string remaining;
     for (size_t j = seg_idx; j < count; ++j) {
-      remaining.append(segments.conversion_segment(j).key());
+      const auto& s = segments.conversion_segment(j);
+      if (s.segment_type() != converter::Segment::FREE || !IsRerankableSegment(s)) break;
+      remaining.append(s.key());
     }
     const size_t supplemental_prefix_chars = SupplementalPrefixChars(remaining);
     if (supplemental_prefix_chars > 0 && supplemental_prefix_chars <= 20 &&
@@ -1640,7 +1926,8 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
   // signals even when the host application exposes no surrounding document
   // text.
   if (!live && preceding_text.empty() &&
-      !has_in_composition_context && !has_internal_phrase_context) {
+      !has_in_composition_context && !has_internal_phrase_context &&
+      !HasSupplementalSegment(*segments)) {
     return user_dict_applied;
   }
 
@@ -1648,7 +1935,7 @@ bool AiRewriter::Rewrite(const ConversionRequest& request,
   for (size_t i = 0; i < segments->conversion_segments_size(); ++i) {
     converter::Segment* seg = segments->mutable_conversion_segment(i);
     if (seg != nullptr && IsRerankableSegment(*seg)) {
-      AddSupplementalCandidates(seg);
+      AddSupplementalCandidates(seg, ContextBeforeSegment(*segments, i, preceding_text));
       if (seg->candidates_size() >= 2) {
         ++rerankable_segments;
       }

@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 from collections import OrderedDict, deque
+from concurrent.futures import Future
 from copy import deepcopy
 import json
 import logging
@@ -360,21 +361,82 @@ class ResponseCache:
         self.ttl_seconds = max(0.0, float(ttl_seconds))
         self._entries: OrderedDict[str, tuple[float, Dict[str, Any]]] = OrderedDict()
         self._lock = threading.RLock()
+        self._pending = {}
+        self._generation = 0
 
     def clear_cache(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._pending.clear()
+            self._generation += 1
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._delegate, name)
 
     @staticmethod
-    def _key(request: Dict[str, Any]) -> str:
+    def _clone_response(response: Optional[Dict[str, Any]], request_id: Any = None) -> Optional[Dict[str, Any]]:
+        if response is None:
+            return None
+        out = dict(response)
+        if request_id is not None:
+            out["request_id"] = request_id
+        if "segments" in out:
+            out["segments"] = [
+                {
+                    **seg,
+                    **(
+                        {"candidate_order": list(seg["candidate_order"])}
+                        if "candidate_order" in seg
+                        else {}
+                    ),
+                }
+                for seg in out["segments"]
+            ]
+        elif "candidates" in out:
+            out["candidates"] = [dict(c) for c in out["candidates"]]
+        return out
+
+    @staticmethod
+    def _key(request: Dict[str, Any]) -> Any:
+        req_id = str(request.get("request_id", ""))
+        focus = req_id.startswith("focus-")
+        if "segments" in request:
+            comp = request.get("composition")
+            comp_key = (
+                (comp.get("preceding_text", ""), comp.get("following_text", ""), tuple(comp.get("readings", ())))
+                if isinstance(comp, dict) else None
+            )
+            return (
+                "batch",
+                focus,
+                request.get("inference_trigger", ""),
+                comp_key,
+                tuple(
+                    (
+                        seg.get("id", ""),
+                        seg.get("preceding_text", ""),
+                        seg.get("following_text", ""),
+                        seg.get("read", ""),
+                        seg.get("raw_ascii", ""),
+                        tuple(
+                            (
+                                c.get("id", ""),
+                                c.get("text", ""),
+                                c.get("surface", ""),
+                                c.get("rank", 0),
+                                c.get("cost"),
+                                c.get("wcost"),
+                                c.get("typing_correction", False),
+                            )
+                            for c in seg.get("candidates", ())
+                        ),
+                    )
+                    for seg in request["segments"]
+                ),
+            )
         value = dict(request)
-        request_id = str(value.pop("request_id", ""))
-        # Focus clients request candidate order/score gap in the response.
-        # Never let a legacy response without that information poison the cache.
-        value["_focus_response"] = request_id.startswith("focus-")
+        value.pop("request_id", None)
+        value["_focus_response"] = focus
         return json.dumps(
             value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         )
@@ -388,20 +450,37 @@ class ResponseCache:
                 stored_at, response = entry
                 if now - stored_at <= self.ttl_seconds:
                     self._entries.move_to_end(key)
-                    cached = deepcopy(response)
-                    cached["request_id"] = request["request_id"]
-                    return cached
+                    return self._clone_response(response, request["request_id"])
                 self._entries.pop(key, None)
 
-        response = compute(request)
-        if getattr(response, "cacheable", True) is False:
-            return response
-        if response is not None:
+            generation = self._generation
+            pending = self._pending.get(key)
+            if pending is None and request.get("request_id", "").startswith("focus-"):
+                self._pending[key] = Future()
+            leader = self._pending.get(key)
+
+        if pending is not None:
+            return self._clone_response(pending.result(), request["request_id"])
+
+        try:
+            response = compute(request)
+        except BaseException as exc:
             with self._lock:
-                self._entries[key] = (time.perf_counter(), deepcopy(response))
-                self._entries.move_to_end(key)
-                while len(self._entries) > self.max_entries:
-                    self._entries.popitem(last=False)
+                if leader is not None:
+                    leader.set_exception(exc)
+                    if generation == self._generation:
+                        self._pending.pop(key, None)
+            raise
+        with self._lock:
+            if leader is not None:
+                leader.set_result(response)
+            if generation == self._generation:
+                self._pending.pop(key, None)
+                if response is not None and getattr(response, "cacheable", True):
+                    self._entries[key] = (time.perf_counter(), self._clone_response(response))
+                    self._entries.move_to_end(key)
+                    while len(self._entries) > self.max_entries:
+                        self._entries.popitem(last=False)
         return response
 
     def rank(self, request: Dict[str, Any]) -> Dict[str, Any]:
@@ -474,11 +553,27 @@ def summarize_batch_reorder(
     return changed, promoted
 
 
-def process_line(line: bytes, ranker: Any) -> Optional[bytes]:
+def _decode_line(line: bytes | bytearray) -> Optional[Dict[str, Any]]:
     try:
         if len(line) > MAX_LINE_BYTES:
             raise ProtocolError("JSON line is too large")
         request = loads_strict(line.decode("utf-8"))
+        if not isinstance(request, dict):
+            raise ProtocolError("expected a JSON object")
+        return request
+    except (ValueError, RecursionError) as exc:
+        LOG.warning("dropping invalid request: %s", exc)
+        return None
+
+
+def process_line(line: bytes, ranker: Any) -> Optional[bytes]:
+    request = _decode_line(line)
+    return None if request is None else _process_request(request, ranker)
+
+
+def _process_request(request: Dict[str, Any], ranker: Any,
+                     stats_response: Optional[Dict[str, Any]] = None) -> Optional[bytes]:
+    try:
         if isinstance(request, dict) and "command" in request:
             cmd = str(request.get("command", ""))
             req_id = str(request.get("request_id", "cmd"))
@@ -622,6 +717,8 @@ def process_line(line: bytes, ranker: Any) -> Optional[bytes]:
             else:
                 response = _compact_batch_fallback(req_val, ranker)
             clean_response = validate_batch_response(response, req_val)
+            if stats_response is not None:
+                stats_response.update(clean_response)
             return (
                 json.dumps(clean_response, ensure_ascii=False, separators=(",", ":"))
                 + "\n"
@@ -657,6 +754,8 @@ def process_line(line: bytes, ranker: Any) -> Optional[bytes]:
             ],
         }
         validate_response(clean_response, req_val)
+        if stats_response is not None:
+            stats_response.update(clean_response)
         return (json.dumps(clean_response, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     except (UnicodeDecodeError, json.JSONDecodeError, ProtocolError, TypeError, ValueError) as exc:
         LOG.warning("dropping invalid request: %s", exc)
@@ -734,42 +833,43 @@ def _windows_pipe_server(pipe_name: str, ranker: Any, show_ui: bool = True,
 
     def _serve_client(handle: int) -> None:
         buf = ctypes.create_string_buffer(16384)
+        view = memoryview(buf).cast("B")
         read = ctypes.c_uint32()
         written = ctypes.c_uint32()
         pending = bytearray()
         try:
             while True:
-                while b"\n" not in pending:
+                newline = pending.find(b"\n")
+                while newline < 0:
                     if len(pending) >= MAX_LINE_BYTES:
                         return
                     ok = k32.ReadFile(handle, buf, len(buf), ctypes.byref(read), None)
                     if not ok or read.value == 0:
                         return
-                    pending.extend(buf.raw[: read.value])
-                newline = pending.find(b"\n")
-                raw_line = bytes(pending[: newline + 1])
-                del pending[: newline + 1]
-                if not raw_line.strip():
-                    continue
-
-                request_id = ""
-                observed: Dict[str, Any] = {}
-                try:
-                    observed = loads_strict(raw_line[:-1].decode("utf-8"))
-                    if isinstance(observed, dict):
-                        request_id = str(observed.get("request_id", ""))
-                except Exception:
-                    observed = {}
-
-                trigger = observed.get("inference_trigger") if isinstance(observed, dict) else None
-                is_explicit = trigger == "explicit"
-
+                    start = len(pending)
+                    pending.extend(view[:read.value])
+                    newline = pending.find(b"\n", start)
+                if newline + 1 == len(pending):
+                    raw_line, pending = pending, bytearray()
+                else:
+                    raw_line = pending[:newline + 1]
+                    del pending[:newline + 1]
                 started = time.perf_counter()
+                observed = _decode_line(raw_line)
+                if observed is None:
+                    continue
+                request_id = str(observed.get("request_id", ""))
+                trigger = observed.get("inference_trigger")
+                is_explicit = trigger == "explicit"
+                is_mozc_id = request_id.startswith(("mozc-", "focus-mozc-"))
+                is_ime = (is_mozc_id and trigger in ("explicit", "realtime")
+                          and "command" not in observed)
+                response = {} if runtime_status is not None and is_ime else None
                 if is_explicit and show_ui:
                     with indicator.active():
-                        output = process_line(raw_line, ranker)
+                        output = _process_request(observed, ranker, response)
                 else:
-                    output = process_line(raw_line, ranker)
+                    output = _process_request(observed, ranker, response)
                 if output is None:
                     continue
 
@@ -781,8 +881,6 @@ def _windows_pipe_server(pipe_name: str, ranker: Any, show_ui: bool = True,
 
                 if runtime_status is not None:
                     p50, p95 = runtime_status.record_latency(latency_ms)
-                    is_mozc_id = request_id.startswith("mozc-") or request_id.startswith("focus-mozc-")
-                    is_ime = is_mozc_id and trigger in {"explicit", "realtime"}
                     updates: Dict[str, Any] = dict(
                         requests=int(runtime_status.data["requests"]) + 1,
                         ime_requests=(
@@ -807,8 +905,7 @@ def _windows_pipe_server(pipe_name: str, ranker: Any, show_ui: bool = True,
                             updates["cache_stats"] = ranker.cache_stats()
                         except Exception:
                             pass
-                    if is_ime:
-                        response = loads_strict(output.decode("utf-8"))
+                    if response is not None:
                         if isinstance(observed.get("segments"), list):
                             changed_count, promoted_count = summarize_batch_reorder(
                                 observed, response
@@ -992,13 +1089,17 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             load_started = time.perf_counter()
             product_settings = load_settings(args.settings_file)
             selected_model = args.ensemble_model[0] if args.ensemble_model else None
+            from ranker.parallel import model_directory, ParallelScorer
+            directory = model_directory(product_settings)
             ranker = OnnxDualEncoderIMEReranker(
-                settings=product_settings,
+                settings={**product_settings, "compute_mode": "cpu"} if directory else product_settings,
                 model_path=selected_model,
                 candidate_warmup_limit=0,
             )
+            if directory and ranker.model_architecture == "v2-multislot":
+                ranker.parallel = ParallelScorer(directory)
             LOG.info(
-                "Dual-Encoder 70M ONNX model loaded in %.1f ms (device=%s, model=%s)",
+                "Dual-Encoder ONNX model loaded in %.1f ms (device=%s, model=%s)",
                 (time.perf_counter() - load_started) * 1000.0,
                 ranker.device,
                 ranker.model_path,
