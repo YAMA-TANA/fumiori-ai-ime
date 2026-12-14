@@ -58,8 +58,15 @@ class PersistentEmbeddingStore:
         self.path = Path(path)
         self.model_key = str(model_key)
         self.dimension = int(dimension)
+        self._read_only = bool(read_only)
         self._lock = threading.RLock()
         self._connection: Optional[sqlite3.Connection] = None
+        self._known_words: Optional[set[str]] = None
+        self._pending_writes: dict[str, np.ndarray] = {}
+        self._write_cond = threading.Condition(self._lock)
+        self._write_queue: list[tuple[list[str], np.ndarray, bool]] = []
+        self._writer_stop = False
+        self._writer_thread: Optional[threading.Thread] = None
         try:
             if read_only:
                 self._connection = sqlite3.connect(
@@ -67,6 +74,8 @@ class PersistentEmbeddingStore:
                     uri=True, check_same_thread=False,
                 )
                 self._connection.execute("PRAGMA mmap_size=1073741824")
+                self._connection.execute("PRAGMA cache_size=-65536")
+                self._connection.execute("PRAGMA temp_store=MEMORY")
                 if self._connection.execute(
                     "SELECT 1 FROM candidate_embeddings WHERE model_key = ? LIMIT 1",
                     (self.model_key,),
@@ -105,6 +114,13 @@ class PersistentEmbeddingStore:
                 """
             )
             self._connection.commit()
+            # Keep a lightweight in-memory key index for the read-write user store
+            # so lookups for unpersisted words avoid SQLite roundtrips entirely.
+            rows = self._connection.execute(
+                "SELECT word FROM candidate_embeddings WHERE model_key = ?",
+                (self.model_key,),
+            ).fetchall()
+            self._known_words = {str(r[0]) for r in rows}
         except (OSError, sqlite3.Error, ValueError) as exc:
             LOG.warning("candidate embedding store disabled: %s", exc)
             self.close()
@@ -143,6 +159,21 @@ class PersistentEmbeddingStore:
         result: dict[str, np.ndarray] = {}
         try:
             with self._lock:
+                if self._pending_writes:
+                    remaining = []
+                    for word in unique:
+                        vec = self._pending_writes.get(word)
+                        if vec is not None:
+                            result[word] = vec
+                        else:
+                            remaining.append(word)
+                    unique = remaining
+                    if not unique:
+                        return result
+                if self._known_words is not None:
+                    unique = [word for word in unique if word in self._known_words]
+                    if not unique:
+                        return result
                 # Stay below SQLite's parameter limit on older Windows builds.
                 for offset in range(0, len(unique), 400):
                     chunk = unique[offset:offset + 400]
@@ -164,8 +195,60 @@ class PersistentEmbeddingStore:
             LOG.warning("could not read candidate embedding store: %s", exc)
         return result
 
+    def _write_rows_sync(
+        self, unique: list[str], values: np.ndarray, quantize_int8: bool
+    ) -> None:
+        now = time.time()
+        rows = [
+            (
+                self.model_key,
+                word,
+                self.dimension,
+                _encode_vector_blob(vector, quantize_int8=quantize_int8),
+                now,
+            )
+            for word, vector in zip(unique, values)
+        ]
+        try:
+            with self._lock:
+                if self._connection is None:
+                    return
+                self._connection.executemany(
+                    """
+                    INSERT OR REPLACE INTO candidate_embeddings
+                    (model_key, word, dimension, embedding, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+                self._connection.commit()
+                if self._known_words is not None:
+                    self._known_words.update(unique)
+        except sqlite3.Error as exc:
+            LOG.warning("could not write candidate embedding store: %s", exc)
+
+    def _async_writer_loop(self) -> None:
+        while True:
+            with self._lock:
+                while not self._write_queue and not self._writer_stop:
+                    self._write_cond.wait(timeout=1.0)
+                if not self._write_queue and self._writer_stop:
+                    return
+                items = list(self._write_queue)
+                self._write_queue.clear()
+            for unique, values, quantize_int8 in items:
+                self._write_rows_sync(unique, values, quantize_int8)
+                with self._lock:
+                    for word in unique:
+                        self._pending_writes.pop(word, None)
+
     def put_many(
-        self, words: Iterable[str], embeddings: np.ndarray, *, quantize_int8: bool = False
+        self,
+        words: Iterable[str],
+        embeddings: np.ndarray,
+        *,
+        quantize_int8: bool = False,
+        async_write: bool = False,
     ) -> None:
         if self._connection is None:
             return
@@ -176,29 +259,26 @@ class PersistentEmbeddingStore:
         if values.shape[1] != self.dimension:
             LOG.warning("ignoring candidate vectors with dimension %s", values.shape)
             return
-        rows = [
-            (
-                self.model_key,
-                word,
-                self.dimension,
-                _encode_vector_blob(vector, quantize_int8=quantize_int8),
-                time.time(),
-            )
-            for word, vector in zip(unique, values)
-        ]
-        try:
-            with self._lock:
-                self._connection.executemany(
-                    """
-                    INSERT OR REPLACE INTO candidate_embeddings
-                    (model_key, word, dimension, embedding, updated_at)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    rows,
+        if not async_write:
+            self._write_rows_sync(unique, values, quantize_int8)
+            return
+        copied = np.array(values, dtype=np.float32, copy=True)
+        with self._lock:
+            if self._connection is None or self._writer_stop:
+                return
+            for word, vec in zip(unique, copied):
+                self._pending_writes[word] = vec
+            if self._known_words is not None:
+                self._known_words.update(unique)
+            self._write_queue.append((unique, copied, quantize_int8))
+            if self._writer_thread is None or not self._writer_thread.is_alive():
+                self._writer_thread = threading.Thread(
+                    target=self._async_writer_loop,
+                    name="yamatana-sqlite-writer",
+                    daemon=True,
                 )
-                self._connection.commit()
-        except sqlite3.Error as exc:
-            LOG.warning("could not write candidate embedding store: %s", exc)
+                self._writer_thread.start()
+            self._write_cond.notify()
 
     def load_recent(self, limit: int = 50_000) -> dict[str, np.ndarray]:
         """Bulk-load recent vectors into RAM so live ranking never hits disk."""
@@ -348,6 +428,13 @@ class PersistentEmbeddingStore:
             return 0
 
     def close(self) -> None:
+        writer = None
+        with self._lock:
+            self._writer_stop = True
+            self._write_cond.notify_all()
+            writer = self._writer_thread
+        if writer is not None and writer.is_alive():
+            writer.join(timeout=5.0)
         with self._lock:
             if self._connection is not None:
                 self._connection.close()

@@ -1,0 +1,191 @@
+--- a/src/rewriter/ai_ranker_client.cc
++++ b/src/rewriter/ai_ranker_client.cc
+@@ -7,6 +7,8 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <cmath>
++#include <charconv>
++#include <string_view>
+ #include <cstring>
+ #include <cstdint>
+ #include <map>
+@@ -291,73 +293,70 @@
+   if (output == nullptr || response.empty() || response.back() != '\n') {
+     return false;
+   }
+-  const std::string body = response.substr(0, response.size() - 1);
+-  const std::string prefix =
+-      "{\"request_id\":\"" + request_id + "\",\"segments\":[";
+-  if (body.size() < prefix.size() + 2 ||
+-      body.compare(0, prefix.size(), prefix) != 0 ||
+-      body.substr(body.size() - 2) != "]}") {
+-    return false;
+-  }
+-  const std::string list =
+-      body.substr(prefix.size(), body.size() - prefix.size() - 2);
+-  static const std::regex item(
+-      "\\{\\\"id\\\":\\\"([A-Za-z0-9_.:-]+)\\\","
+-      "\\\"winner_id\\\":\\\"([A-Za-z0-9_.:-]+)\\\","
+-      "\\\"confidence\\\":((?:0|1)(?:\\.[0-9]+)?)"
+-      "(?:,\\\"score_gap\\\":([0-9]{1,10}))?"
+-      R"rx((?:,"candidate_order":\[("[A-Za-z0-9_.:-]+"(?:,"[A-Za-z0-9_.:-]+")*)\])?\})rx");
+-  std::set<std::string> seen;
++  // The ranker emits a fixed, compact JSON schema. Consume it in place and
++  // validate IDs against the request before publishing any partial result.
++  std::string_view input(response);
++  auto take = [&](std::string_view prefix) {
++    if (!input.starts_with(prefix)) return false;
++    input.remove_prefix(prefix.size());
++    return true;
++  };
++  auto read_id = [&](std::string& id) {
++    if (!take("\"")) return false;
++    const size_t n = input.find('"');
++    if (n > 128) return false;
++    id.assign(input.substr(0, n));
++    input.remove_prefix(n + 1);
++    return SafeId(id);
++  };
++  if (!take("{\"request_id\":\"") || !take(request_id) ||
++      !take("\",\"segments\":[")) return false;
++  const bool focus = request_id.starts_with("focus-");
+   std::vector<BatchSegmentResult> parsed;
+-  size_t cursor = 0;
+-  while (cursor < list.size()) {
+-    std::smatch match;
+-    if (!std::regex_search(list.cbegin() + cursor, list.cend(), match, item,
+-                           std::regex_constants::match_continuous)) {
+-      return false;
+-    }
+-    const std::string segment_id = match[1].str();
+-    const std::string winner_id = match[2].str();
+-    double confidence = 0.0;
+-    std::optional<int> score_gap;
+-    try {
+-      confidence = std::stod(match[3].str());
+-      if (match[4].matched) score_gap = std::stoi(match[4].str());
+-    } catch (...) {
+-      return false;
+-    }
+-    const auto allowed_it = allowed.find(segment_id);
+-    if (allowed_it == allowed.end() || !seen.insert(segment_id).second ||
+-        !allowed_it->second.count(winner_id) || !std::isfinite(confidence) ||
+-        confidence < 0.0 || confidence > 1.0 ||
+-        (score_gap && (*score_gap > 1000000000 ||
+-                       !request_id.starts_with("focus-")))) {
+-      return false;
+-    }
+-    std::vector<std::string> candidate_order;
+-    if (match[5].matched) {
+-      if (!request_id.starts_with("focus-")) return false;
+-      std::istringstream order(match[5].str());
+-      std::set<std::string> ordered_ids;
+-      std::string quoted;
+-      while (std::getline(order, quoted, ',')) {
+-        const std::string id = quoted.substr(1, quoted.size() - 2);
+-        if (!allowed_it->second.count(id) || !ordered_ids.insert(id).second) {
+-          return false;
+-        }
+-        candidate_order.push_back(id);
+-      }
+-      if (ordered_ids != allowed_it->second) return false;
+-    }
+-    parsed.push_back({segment_id, winner_id, confidence, score_gap,
+-                      std::move(candidate_order)});
+-    cursor += static_cast<size_t>(match.length());
+-    if (cursor < list.size()) {
+-      if (list[cursor] != ',') return false;
+-      ++cursor;
+-    }
+-  }
+-  if (parsed.size() != allowed.size()) return false;
++  parsed.reserve(allowed.size());
++  for (size_t i = 0; i < allowed.size(); ++i) {
++    BatchSegmentResult row;
++    if ((i && !take(",")) || !take("{\"id\":") || !read_id(row.id) ||
++        !take(",\"winner_id\":") || !read_id(row.winner_id) ||
++        !take(",\"confidence\":")) return false;
++    const auto it = allowed.find(row.id);
++    if (it == allowed.end() || !it->second.count(row.winner_id)) return false;
++    for (const auto& prior : parsed) if (prior.id == row.id) return false;
++
++    if (input.empty() || (input.front() != '0' && input.front() != '1')) return false;
++    size_t n = 1;
++    if (input.size() > 1 && input[1] == '.') {
++      n = input.find_first_not_of("0123456789", 2);
++      if (n == 2 || n == input.npos) return false;
++    }
++    const auto end = input.data() + n;
++    auto number = std::from_chars(input.data(), end, row.confidence);
++    if (number.ec != std::errc{} || number.ptr != end || row.confidence > 1)
++      return false;
++    input.remove_prefix(n);
++    if (focus && take(",\"score_gap\":")) {
++      unsigned gap = 0;
++      auto value = std::from_chars(input.data(), input.data() + input.size(), gap);
++      if (value.ec != std::errc{} || gap > 1000000000 ||
++          (input.front() == '0' && value.ptr != input.data() + 1)) return false;
++      input.remove_prefix(value.ptr - input.data());
++      row.score_gap = static_cast<int>(gap);
++    }
++    if (focus && take(",\"candidate_order\":[")) {
++      auto& order = row.candidate_order;
++      order.reserve(it->second.size());
++      for (size_t k = 0; k < it->second.size(); ++k) {
++        std::string id;
++        if ((k && !take(",")) || !read_id(id) || !it->second.count(id) ||
++            std::find(order.begin(), order.end(), id) != order.end()) return false;
++        order.push_back(std::move(id));
++      }
++      if (!take("]")) return false;
++    }
++    if (!take("}")) return false;
++    parsed.push_back(std::move(row));
++  }
++  if (input != "]}\n") return false;
+   *output = std::move(parsed);
+   return true;
+ }
+@@ -438,14 +437,12 @@
+           !(*allowed)[segment.id].insert(candidate.id).second) {
+         return false;
+       }
+-      std::string escaped_id;
+       std::string escaped_value;
+-      if (!EscapeJson(candidate.id, &escaped_id) ||
+-          !EscapeJson(candidate.value, &escaped_value)) {
++      if (!EscapeJson(candidate.value, &escaped_value)) {
+         return false;
+       }
+       if (candidate_index) json << ',';
+-      json << "{\"id\":\"" << escaped_id << "\",\"text\":\""
++      json << "{\"id\":\"" << candidate.id << "\",\"text\":\""
+            << escaped_value << "\",\"rank\":"
+            << candidate.original_rank;
+       if (!candidate.surface.empty() && candidate.surface != candidate.value) {
+@@ -460,7 +457,7 @@
+     json << "]}";
+   }
+   json << "]}\n";
+-  *payload = json.str();
++  *payload = std::move(json).str();
+   return payload->size() <= kMaxRequestBytes;
+ }
+ 
+@@ -568,14 +565,12 @@
+         !allowed.insert(candidate.id).second) {
+       return false;
+     }
+-    std::string escaped_id;
+     std::string escaped_value;
+-    if (!EscapeJson(candidate.id, &escaped_id) ||
+-        !EscapeJson(candidate.value, &escaped_value)) {
++    if (!EscapeJson(candidate.value, &escaped_value)) {
+       return false;
+     }
+     if (i) json << ',';
+-    json << "{\"id\":\"" << escaped_id << "\",\"text\":\""
++    json << "{\"id\":\"" << candidate.id << "\",\"text\":\""
+          << escaped_value << "\",\"rank\":" << candidate.original_rank
+          << '}';
+   }

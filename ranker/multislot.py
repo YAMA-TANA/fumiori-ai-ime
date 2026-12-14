@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Sequence
 
 MAX_CONTEXT_TOKENS = 192
@@ -18,9 +19,13 @@ class RuntimeTokenizer:
         self.sep_token_id = tokenizer.token_to_id("<sep>")
         if None in (self.cls_token_id, self.mask_token_id, self.sep_token_id):
             raise ValueError("Multi-Slot tokenizer is missing special token IDs")
+        self._encode_cached = lru_cache(maxsize=4096)(self._encode_uncached)
+
+    def _encode_uncached(self, text: str, add_special_tokens: bool) -> tuple[int, ...]:
+        return tuple(self.tokenizer.encode(text, add_special_tokens=add_special_tokens).ids)
 
     def encode(self, text, *, add_special_tokens):
-        return self.tokenizer.encode(text, add_special_tokens=add_special_tokens).ids
+        return list(self._encode_cached(text, bool(add_special_tokens)))
 
 
 def pack_slots(tokenizer, before: str, readings: Sequence[str], after: str):

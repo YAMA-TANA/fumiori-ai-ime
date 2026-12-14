@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import OrderedDict, deque
 from contextlib import contextmanager
+from functools import lru_cache
 import logging
 import json
 import hashlib
@@ -201,6 +202,24 @@ def _model_fingerprint(path: Path) -> str:
     return digest.hexdigest()
 
 
+# CPU-only specialization produced by scripts/optimize_multislot_graph.py.
+_MULTISLOT_SOURCE = "e1618fe5920c0bb070db11392f1d7ae328a179ff15659b62b1fc34f30e3b3225"
+_MULTISLOT_OPT = "9c9d7338db04dfb9a01921fa11043def411716b4b2bad63d69f90e111fba4e8e"
+
+
+def _cpu_graph(model: Path, digest: str) -> Path:
+    if digest != _MULTISLOT_SOURCE or os.getenv("YAMATANA_DISABLE_GRAPH_OPT") == "1":
+        return model
+    name = "dual-encoder-v2-130m-int8.opt.onnx"
+    for candidate in (model.with_name(name), Path(__file__).resolve().parents[1] / "build" / name):
+        try:
+            if candidate.is_file() and _model_fingerprint(candidate) == _MULTISLOT_OPT:
+                return candidate
+        except OSError:
+            LOG.warning("Cannot read optimized graph %s", candidate)
+    return model
+
+
 class OnnxDualEncoderIMEReranker:
     """Ultra-low latency IME reranker based on Dual-Encoder ONNX, dot-product vector search,
     safe boundary selection, and multi-segment batch dot-product."""
@@ -340,7 +359,25 @@ class OnnxDualEncoderIMEReranker:
             # Batch-1 Multi-Slot INT8 peaks at 4 threads on desktop CPUs (~7.4ms
             # vs ~21ms with 6+ threads due to thread-pool/E-core coordination).
             options.intra_op_num_threads = min(4, max(2, (os.cpu_count() or 2) // 2))
-            options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+            # Brief busy-waiting reduces wakeup delays between small INT8 operators.
+            spin = os.getenv("FUMIORI_CPU130_TRIAL") == "1" and os.getenv("FUMIORI_SPIN") != "0"
+            options.add_session_config_entry("session.intra_op.allow_spinning", "1" if spin else "0")
+        self._idle_multislot_prefetch = False
+        if not use_gpu and is_multislot_model and os.getenv("FUMIORI_CPU130_TRIAL") == "1":
+            self._idle_multislot_prefetch = True
+            depth = os.getenv("FUMIORI_INLINE_DEPTH", "")
+            self._inline_depth = int(depth) if depth in ("1", "2", "3", "4", "6") else 0
+            try:
+                from ranker.fast_cores import use_fast_cores
+                cores = use_fast_cores()
+                if cores:
+                    # With eight physical performance cores, leave two for
+                    # tokenization and the parallel GPU worker.
+                    if cores >= 8 and "130m" in resolved_model.name.lower():
+                        options.intra_op_num_threads = 6
+                    LOG.info("CPU130 trial: %d performance cores", cores)
+            except (AttributeError, OSError, ImportError) as exc:
+                LOG.warning("CPU130 affinity unchanged: %s", exc)
         if cpu_threads is not None:
             options.intra_op_num_threads = cpu_threads
 
@@ -355,11 +392,30 @@ class OnnxDualEncoderIMEReranker:
         else:
             providers = ["CPUExecutionProvider"]
 
-        LOG.info("Initializing Dual-Encoder ONNX session from %s with providers %s...", self.model_path, providers)
-        self.session = ort.InferenceSession(self.model_path, options, providers=providers)
+        # Retain the source fingerprint for the bundled candidate vectors.
+        model = Path(self.model_path)
+        model_key = _model_fingerprint(model)
+        graph = _cpu_graph(model, model_key) if providers == ["CPUExecutionProvider"] else model
+        LOG.info("Initializing Dual-Encoder ONNX session from %s with providers %s...", graph, providers)
+        try:
+            self.session = ort.InferenceSession(str(graph), options, providers=providers)
+        except Exception:
+            if graph == model:
+                raise
+            LOG.warning("Optimized graph failed to load, retrying original", exc_info=True)
+            self.session = ort.InferenceSession(self.model_path, options, providers=providers)
         self.device = "gpu" if any(provider in self.session.get_providers() for provider in (
             "CUDAExecutionProvider", "DmlExecutionProvider",
         )) else "cpu"
+        self._context_pool = None
+        mode = os.getenv("FUMIORI_CPU130_OVERLAP")
+        if self._idle_multislot_prefetch and self.device == "cpu" and mode in ("shared", "split"):
+            from concurrent.futures import ThreadPoolExecutor
+            self._context_session = (
+                ort.InferenceSession(self.model_path, options, providers=providers)
+                if mode == "split" else self.session
+            )
+            self._context_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="slot-context")
         self.model_architecture = "v1"
         self._slot_tokenizer = None
         self._proj_dim = 384
@@ -396,6 +452,7 @@ class OnnxDualEncoderIMEReranker:
         # The persistent store below is float16 on disk; scoring remains
         # float32 so the dot-product path does not lose precision.
         self.candidate_cache: OrderedDict[str, np.ndarray] = OrderedDict()
+        self._bundled_misses: set[str] = set()
         self._candidate_lookup_lock = threading.Lock()
         # Bounded LRU cache for context vectors keyed by exact safe context
         # string.  Never cleared wholesale on minor edits so cursor moves,
@@ -427,7 +484,6 @@ class OnnxDualEncoderIMEReranker:
             name: deque(maxlen=512)
             for name in ("model_lock_wait_ms", "context_onnx_ms", "candidate_onnx_ms")
         }
-        model_key = _model_fingerprint(Path(self.model_path))
         if self._slot_tokenizer is not None:
             model_key += ":" + _model_fingerprint(path) + ":" + _model_fingerprint(tokenizer_path)
         store_override = os.environ.get("YAMATANA_CANDIDATE_STORE")
@@ -443,6 +499,30 @@ class OnnxDualEncoderIMEReranker:
             self.bundled_candidate_store = PersistentEmbeddingStore(
                 dictionary, model_key, dimension=self._proj_dim, read_only=True,
             )
+        self._morph = None
+        self._morph_split = None
+        if self.bundled_candidate_store and os.getenv("FUMIORI_MORPH_SUFFIX")=="1":
+            try:
+                import fugashi
+                tagger = fugashi.Tagger()
+                self._morph = tagger
+
+                @lru_cache(maxsize=8192)
+                def _morph_split(word: str) -> Optional[tuple[str, ...]]:
+                    if len(word) <= 1 or word.isascii():
+                        return None
+                    tokens = list(tagger(word))
+                    if (
+                        len(tokens) > 1
+                        and "".join(t.surface for t in tokens) == word
+                        and all(t.feature.pos1 in ("助詞", "助動詞") for t in tokens[1:])
+                    ):
+                        return tuple(t.surface for t in tokens)
+                    return None
+
+                self._morph_split = _morph_split
+            except (ImportError, RuntimeError, OSError):
+                LOG.warning("Morphology unavailable, using original candidate encoder")
         self.user_corrections: dict[tuple[str, str], str] = (
             self.candidate_store.load_user_corrections()
         )
@@ -516,7 +596,7 @@ class OnnxDualEncoderIMEReranker:
                 "attention_mask": attention_mask,
             }
             if self._slot_tokenizer is not None:
-                hidden = self._run_onnx("last_hidden_state", ort_inputs, context=False).astype(np.float32)
+                hidden = self._run_onnx("last_hidden_state", ort_inputs, context=False).astype(np.float32, copy=False)
                 pooled = (hidden * attention_mask[..., None]).sum(axis=1)
                 pooled /= np.maximum(attention_mask.sum(axis=1, keepdims=True), 1)
                 return self._project_multislot(pooled, "candidate_head")
@@ -526,9 +606,9 @@ class OnnxDualEncoderIMEReranker:
     def _project_multislot(self, vectors: np.ndarray, head: str) -> np.ndarray:
         weight, bias = self._projection_heads[head]
         centered = vectors - vectors.mean(axis=-1, keepdims=True)
-        scaled = centered / np.sqrt((centered ** 2).mean(axis=-1, keepdims=True) + 1e-5)
-        # A small projection is cheaper on one thread than dispatching a
-        # second thread pool after ONNX Runtime finishes the forward pass.
+        scaled = centered / np.sqrt((centered * centered).mean(axis=-1, keepdims=True) + 1e-5)
+        # Keep projection single-threaded (einsum avoids spawning OpenBLAS's
+        # thread pool while ONNX Runtime is spinning on pinned P-cores).
         projected = np.einsum("...i,ji->...j", scaled, weight, optimize=False) + bias
         norms = np.linalg.norm(projected, axis=-1, keepdims=True)
         return projected / np.maximum(norms, 1e-12)
@@ -576,6 +656,9 @@ class OnnxDualEncoderIMEReranker:
 
     @contextmanager
     def _model_access(self, *, context: bool):
+        if context and getattr(self, "_context_pool", None) is not None:
+            yield
+            return
         started = time.perf_counter()
         with self._model_condition:
             self._waiting_context += int(context)
@@ -596,7 +679,8 @@ class OnnxDualEncoderIMEReranker:
 
     def _run_onnx(self, output: str, inputs: dict, *, context: bool) -> np.ndarray:
         started = time.perf_counter()
-        result = self.session.run([output], inputs)[0]
+        session = getattr(self, "_context_session", self.session) if context else self.session
+        result = session.run([output], inputs)[0]
         self._record_timing("context_onnx_ms" if context else "candidate_onnx_ms", started)
         return result
 
@@ -650,12 +734,15 @@ class OnnxDualEncoderIMEReranker:
 
     def _run_multislot_candidate_prefetch(self, *, persist: bool = True) -> None:
         while True:
+            if getattr(self, "_idle_multislot_prefetch", False):
+                self._wait_for_live_prefetch()
             batch: list[str] = []
             with self._multislot_async_lock:
+                if not self._multislot_async_words:
+                    self._multislot_async_worker = None
+                    return
                 while self._multislot_async_words and len(batch) < 16:
                     batch.append(self._multislot_async_words.popleft())
-            if not batch:
-                return
             try:
                 self._multislot_candidate_embeddings(batch, persist=persist, max_inline_encode=None)
             except Exception:
@@ -668,6 +755,7 @@ class OnnxDualEncoderIMEReranker:
         *,
         persist: bool = True,
         max_inline_encode: Optional[int] = None,
+        inline_allowed: Optional[set[str]] = None,
     ) -> dict[str, np.ndarray]:
         # Serialize the lookup/encode/persist sequence for true misses. Context
         # inference runs before entering this lock and between encoder batches.
@@ -680,7 +768,22 @@ class OnnxDualEncoderIMEReranker:
                     self.candidate_cache.move_to_end(word)
             self._bump_stat("candidate_ram_hits", len(vectors))
             missing = [word for word in unique if word not in vectors]
-            supplied = self.bundled_candidate_store.get_many(missing) if self.bundled_candidate_store else {}
+            bundled_misses = getattr(self, "_bundled_misses", None)
+            if self.bundled_candidate_store:
+                query_bundled = (
+                    [word for word in missing if word not in bundled_misses]
+                    if bundled_misses is not None
+                    else missing
+                )
+                supplied = self.bundled_candidate_store.get_many(query_bundled) if query_bundled else {}
+                if bundled_misses is not None and query_bundled:
+                    for word in query_bundled:
+                        if word not in supplied:
+                            bundled_misses.add(word)
+                    if len(bundled_misses) > 65_536:
+                        bundled_misses.clear()
+            else:
+                supplied = {}
             self._bump_stat("candidate_bundled_ssd_hits", len(supplied))
             pending = [word for word in missing if word not in supplied]
             persisted = self.candidate_store.get_many(pending)
@@ -690,21 +793,54 @@ class OnnxDualEncoderIMEReranker:
             self._bump_stat("candidate_hits", len(unique) - len(pending))
             supplied.update(persisted)
             deferred: list[str] = []
+            if inline_allowed is not None:
+                deferred = [word for word in pending if word not in inline_allowed]
+                pending = [word for word in pending if word in inline_allowed]
             if max_inline_encode is not None and len(pending) > max_inline_encode:
-                deferred = pending[max_inline_encode:]
+                deferred = pending[max_inline_encode:] + deferred
                 pending = pending[:max_inline_encode]
+            if deferred:
                 self._bump_stat("candidate_deferred_async", len(deferred))
             for start in range(0, len(pending), 16):
                 batch = pending[start:start + 16]
+                if getattr(self, "_morph", None) is not None and max_inline_encode is not None:
+                    morph_split = getattr(self, "_morph_split", None)
+                    groups = {}
+                    if morph_split is not None:
+                        for word in batch:
+                            split = morph_split(word)
+                            if split is not None:
+                                groups[word] = split
+                    else:
+                        for word in batch:
+                            tokens = list(self._morph(word))
+                            if (len(tokens)>1 and "".join(t.surface for t in tokens)==word
+                                and all(t.feature.pos1 in ("助詞", "助動詞") for t in tokens[1:])):
+                                groups[word] = [t.surface for t in tokens]
+                    parts = self.bundled_candidate_store.get_many(
+                        [t for g in groups.values() for t in g]) if groups else {}
+                    for word, group in groups.items():
+                        if all(t in parts for t in group):
+                            v = sum(parts[t] for t in group) + 2*parts[group[0]]
+                            n = np.linalg.norm(v)
+                            if n>1e-8:
+                                supplied[word] = (v/n).astype(np.float16).astype(np.float32)
+                    # Persist only vectors computed by the original encoder.
+                    batch = [word for word in batch if word not in supplied]
+                    if not batch:
+                        continue
                 embeddings = self.encode_texts(batch, max_length=24)
                 # Use the same precision for new, packaged and persisted rows.
                 embeddings = embeddings.astype(np.float16).astype(np.float32)
                 if persist:
-                    self.candidate_store.put_many(batch, embeddings)
+                    try:
+                        self.candidate_store.put_many(batch, embeddings, async_write=True)
+                    except TypeError:
+                        self.candidate_store.put_many(batch, embeddings)
                 supplied.update(zip(batch, embeddings))
             with self._cache_lock:
                 self.candidate_cache.update(supplied)
-                while len(self.candidate_cache) > 16_384:
+                while len(self.candidate_cache) > 65_536:
                     self.candidate_cache.popitem(last=False)
             vectors.update(supplied)
         if deferred:
@@ -818,36 +954,49 @@ class OnnxDualEncoderIMEReranker:
             return None
         user_preferred = (
             self._lookup_user_correction(reading, prefix, words)
-            if use_user_correction else None
+            if use_user_correction and getattr(self, "user_corrections", True) else None
         )
         user_dict_preferred = (
-            self._lookup_user_dictionary(reading, words) if user_preferred is None else None
+            self._lookup_user_dictionary(reading, words)
+            if user_preferred is None and getattr(self, "user_dictionary_lookup", True) else None
         )
         custom_winner, custom_bonuses = (
             score_custom_instruction_profile(self.custom_profile, reading, words)
-            if user_preferred is None and user_dict_preferred is None
+            if user_preferred is None and user_dict_preferred is None and self.custom_profile.has_any_rule()
             else (None, {})
         )
         explicit_preferred = user_preferred or user_dict_preferred or custom_winner
 
-        has_japanese = any(not word.isascii() and not is_ambiguous_english(word)
-                           for word in words)
-        width_scores = [
-            0.0 if has_japanese and is_ambiguous_english(w, reading) else modeless_width_adjustment(
-                w,
-                words,
-                modeless_halfwidth=self.modeless_halfwidth,
-                digit_style=self.custom_profile.digit_style,
-                alpha_width=self.custom_profile.alpha_width,
-            )
+        # Fast-path: skip O(N^2) NFKC width comparisons when no candidate has fullwidth alnum.
+        has_any_fullwidth = self.modeless_halfwidth and any(
+            any("０" <= ch <= "９" or "Ａ" <= ch <= "Ｚ" or "ａ" <= ch <= "ｚ" for ch in w)
             for w in words
-        ]
-        english_scores = [
-            seamless_english_adjustment(
-                w, reading, prefix, suffix, words, seamless_english=self.seamless_english
-            )
-            for w in words
-        ]
+        )
+        if has_any_fullwidth:
+            has_japanese = any(not word.isascii() and not is_ambiguous_english(word)
+                               for word in words)
+            width_scores = [
+                0.0 if has_japanese and is_ambiguous_english(w, reading) else modeless_width_adjustment(
+                    w,
+                    words,
+                    modeless_halfwidth=self.modeless_halfwidth,
+                    digit_style=self.custom_profile.digit_style,
+                    alpha_width=self.custom_profile.alpha_width,
+                )
+                for w in words
+            ]
+        else:
+            width_scores = [0.0] * len(words)
+        if self.seamless_english and any(w.isascii() for w in words):
+            english_scores = [
+                seamless_english_adjustment(
+                    w, reading, prefix, suffix, words, seamless_english=self.seamless_english
+                )
+                if w.isascii() else 0.0
+                for w in words
+            ]
+        else:
+            english_scores = [0.0] * len(words)
         has_custom_bonus = any(abs(v) > 1e-6 for v in custom_bonuses.values())
         has_width_signal = any(abs(v) > 1e-6 for v in width_scores)
         has_english_signal = any(v > 0.0 for v in english_scores)

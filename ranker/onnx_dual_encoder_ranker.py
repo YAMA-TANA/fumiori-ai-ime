@@ -16,6 +16,8 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Sequence
 
+from ranker.repairs import hints
+from ranker.case_frames import resolve as resolve_case_frame
 from ranker.typo_corrector import permits_typo_promotion
 from ranker.protocol import BATCH_SCORE_GAP_REQUEST_PREFIX
 
@@ -43,7 +45,9 @@ try:
     from ranker.scoring import (
         should_block_katakana_demotion,
         should_protect_hiragana_mozc_top,
+        should_protect_katakana_mozc_top,
         should_protect_numeric_mozc_top,
+        should_protect_symbol_mozc_top,
         english_continuation,
         contextual_english_evidence,
         is_ambiguous_english,
@@ -72,7 +76,21 @@ except Exception:  # Lightweight unit-test stubs may omit ranker.scoring.
     ) -> bool:
         return False
 
+    def should_protect_katakana_mozc_top(
+        winner_text: str, mozc_top_text: str, reading: str = ""
+    ) -> bool:
+        return False
+
     def should_protect_numeric_mozc_top(
+        winner_text: str,
+        mozc_top_text: str,
+        reading: str = "",
+        preceding_text: str = "",
+        following_text: str = "",
+    ) -> bool:
+        return False
+
+    def should_protect_symbol_mozc_top(
         winner_text: str, mozc_top_text: str, reading: str = ""
     ) -> bool:
         return False
@@ -250,6 +268,12 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
             self.enable_conditional_twopass = bool(
                 getattr(self, "settings", {}).get("enable_conditional_twopass", True)
             )
+        try:
+            self.twopass_gpu_max_segments = int(
+                os.environ.get("FUMIORI_TWOPASS_GPU_MAX_SEGMENTS", "8")
+            )
+        except ValueError:
+            self.twopass_gpu_max_segments = 8
         if getattr(self, "model_architecture", "v1") == "v2-multislot":
             self._load_multislot_calibration()
         # Coalesce concurrent prefetch/Space requests for the same context.
@@ -515,7 +539,11 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
         limit = self.context_chars if self.context_enabled else 0
         before = before[-limit:] if limit else ""
         after = after[:limit]
-        key = before, readings, after
+        cached, evaluated_now = self._cached_slots(before, readings, after)
+        return cached[offsets], evaluated_now
+
+    def _cached_slots(self, before, readings, after):
+        key = before, tuple(readings), after
         with self._cache_lock:
             cached = self._multislot_cache.get(key)
             if cached is not None:
@@ -532,7 +560,7 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
                     self._multislot_cache.popitem(last=False)
         else:
             self._bump_stat("context_hits")
-        return cached[offsets], evaluated_now
+        return cached, evaluated_now
 
     def rank(self, request: Dict[str, Any]) -> Dict[str, Any]:
         if getattr(self, "model_architecture", "") != "v2-multislot":
@@ -649,15 +677,39 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
         req_id = str(request.get("request_id", ""))
         is_live_focus = req_id.startswith("focus-")
         use_live_hysteresis = realtime or is_live_focus
-        vectors, inferred = self._multislot_vectors(request)
+        scorer = getattr(self, "parallel", None)
+        job = None
+        if scorer and all(_adjacent(a, b) for a, b in zip(segments, segments[1:])):
+            left = segments[0].get("preceding_text", "") if self.context_enabled else ""
+            left = left[-self.context_chars:] if self.context_chars > 0 else ""
+            job = scorer.start(segments, words, left, 0.075 if use_live_hysteresis else 0.150)
+        protected = set()
+        pool = getattr(self, "_context_pool", None)
+        future = pool.submit(self._multislot_vectors, request) if pool is not None else None
+        if future is None:
+            vectors, inferred = self._multislot_vectors(request)
         if realtime or is_live_focus:
             inline_cap = self.multislot_realtime_max_inline_encode
         else:
             inline_cap = None
         try:
-            embeddings = self._multislot_candidate_embeddings(unique, max_inline_encode=inline_cap)
+            depth = getattr(self, "_inline_depth", 0)
+            # Only defer uncached tails when a GPU job covers multiple slots.
+            # An explicit 0 restores unlimited depth within the inline cap.
+            if (
+                job is not None and len(words) > 1 and not depth
+                and "FUMIORI_INLINE_DEPTH" not in os.environ
+            ):
+                depth = 2
+            kwargs = {}
+            if depth and inline_cap is not None:
+                kwargs["inline_allowed"] = {word for row in words for word in row[:depth]}
+            embeddings = self._multislot_candidate_embeddings(unique, max_inline_encode=inline_cap, **kwargs)
         except TypeError:
             embeddings = self._multislot_candidate_embeddings(unique)
+        finally:
+            if future is not None:
+                vectors, inferred = future.result()
         semantic_scores = [
             [
                 float(vector @ embeddings[word]) - self._multislot_candidate_prior(segment["candidates"], rank)
@@ -703,6 +755,7 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
                 str(item["id"]) == str(deterministic[0]["id"]) and item.get("typing_correction")
                 for item in candidates
             ):
+                protected.add(index)
                 winner_id = str(deterministic[0]["id"])
                 result["segments"][index].update(winner_id=winner_id, confidence=0.95)
                 if seg_pos < len(current_decisions):
@@ -710,6 +763,7 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
                 continue
             english = self._english_winner(segment)
             if english is not None:
+                protected.add(index)
                 self._bump_stat("english_auto_hits")
                 result["segments"][index].update(winner_id=english, confidence=0.95)
                 continue
@@ -740,6 +794,7 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
             scores = [score + bonus for score, bonus in zip(base_scores, collocations)]
             learned = self._lookup_user_correction(reading, prefix, alternatives)
             if learned is not None:
+                protected.add(index)
                 self._bump_stat("user_correction_hits")
                 scores = [
                     score + self.multislot_history_bonus if word == learned else score
@@ -779,20 +834,36 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
                     score_gap=safe_gap,
                     candidate_order=[str(candidates[j]["id"]) for j in order],
                 )
+            is_context_free_head = (
+                seg_pos == 0
+                and content_signal_length(comp_before) == 0
+                and content_signal_length(prefix) == 0
+            )
             has_rich_context = (
-                content_signal_length(comp_before) >= 2
-                or content_signal_length(prefix) >= 2
-                or content_signal_length(suffix) >= 3
-                or len(comp_readings) >= 2
+                not is_context_free_head
+                and (
+                    content_signal_length(comp_before) >= 2
+                    or content_signal_length(prefix) >= 2
+                    or content_signal_length(suffix) >= 3
+                    or len(comp_readings) >= 2
+                )
             )
             if realtime:
                 required_margin = (
                     self.multislot_realtime_context_margin
                     if has_rich_context
-                    else self.multislot_realtime_margin
+                    else (
+                        max(self.multislot_realtime_margin, 0.030)
+                        if is_context_free_head
+                        else self.multislot_realtime_margin
+                    )
                 )
             else:
-                required_margin = self.multislot_explicit_margin
+                required_margin = (
+                    max(self.multislot_explicit_margin, 0.025)
+                    if is_context_free_head
+                    else self.multislot_explicit_margin
+                )
             effective_margin = (
                 max(0.0, required_margin - self.multislot_hysteresis_delta)
                 if hysteresis_kept_promoted
@@ -807,6 +878,10 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
                 continue
             if hysteresis_kept_promoted and margin < required_margin:
                 self._bump_stat("hysteresis_holds")
+            if should_protect_symbol_mozc_top(alternatives[winner], alternatives[0], reading):
+                if seg_pos < len(current_decisions):
+                    current_decisions[seg_pos] = (alternatives[0], 0.0)
+                continue
             confirmed_kana = alternatives[winner] == reading and collocations[winner] > 0
             if not confirmed_kana and should_protect_hiragana_mozc_top(
                 alternatives[winner], alternatives[0], reading, suffix,
@@ -814,13 +889,24 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
                 if seg_pos < len(current_decisions):
                     current_decisions[seg_pos] = (alternatives[0], 0.0)
                 continue
-            if should_protect_numeric_mozc_top(alternatives[winner], alternatives[0], reading):
+            if should_protect_numeric_mozc_top(
+                alternatives[winner],
+                alternatives[0],
+                reading,
+                preceding_text=local_prefix,
+                following_text=local_suffix,
+            ):
                 self._bump_stat("numeric_blocks")
                 if seg_pos < len(current_decisions):
                     current_decisions[seg_pos] = (alternatives[0], 0.0)
                 continue
-            if self.katakana_guard and should_block_katakana_demotion(
-                alternatives[winner], alternatives[0], reading, alternatives,
+            if self.katakana_guard and (
+                should_block_katakana_demotion(
+                    alternatives[winner], alternatives[0], reading, alternatives,
+                )
+                or should_protect_katakana_mozc_top(
+                    alternatives[winner], alternatives[0], reading,
+                )
             ):
                 self._bump_stat("katakana_blocks")
                 if seg_pos < len(current_decisions):
@@ -844,9 +930,13 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
 
         # Task 3.2: Conditional 2-pass refinement (triggered only when >=2 ambiguous slots
         # contain both a high-confidence anchor and a low-confidence ambiguous slot).
+        # When the GPU joint selector is running in parallel on long compositions (>8
+        # segments), skip the second CPU ModernBERT pass to avoid tail latency spikes;
+        # CPU-only mode (job is None) keeps 2-pass active for all lengths.
         if (
             self.enable_conditional_twopass
             and len(slot_margins) >= 2
+            and (job is None or len(comp_readings) <= getattr(self, "twopass_gpu_max_segments", 8))
             and (not use_live_hysteresis or len(comp_readings) >= 3)
             and hasattr(self, "encode_slots")
             and getattr(self, "_slot_tokenizer", None) is not None
@@ -876,7 +966,7 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
                 if tuple(refined_inputs) != comp_readings:
                     self._bump_stat("twopass_triggered")
                     try:
-                        refined_all = self.encode_slots(b_ctx, refined_inputs, a_ctx)
+                        refined_all, _ = self._cached_slots(b_ctx, refined_inputs, a_ctx)
                         for seg_idx in low_targets:
                             seg_pos = seg_offsets[seg_idx] if seg_idx < len(seg_offsets) else seg_idx
                             if seg_pos >= len(refined_all):
@@ -895,15 +985,31 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
                             order2 = sorted(range(len(scores2)), key=scores2.__getitem__, reverse=True)
                             w2, r2 = order2[:2]
                             m2 = scores2[w2] - scores2[r2] if math.isfinite(scores2[r2]) else 0.10
+                            prefix2 = str(segment.get("preceding_text", ""))
                             req_m = self.multislot_realtime_context_margin if realtime else self.multislot_explicit_margin
+                            if seg_pos == 0 and content_signal_length(comp_before) == 0 and content_signal_length(prefix2) == 0:
+                                req_m = max(req_m, 0.025)
                             if w2 == 0 or m2 < req_m:
+                                continue
+                            if should_protect_symbol_mozc_top(alternatives[w2], alternatives[0], reading):
                                 continue
                             if should_protect_hiragana_mozc_top(alternatives[w2], alternatives[0], reading, suffix):
                                 continue
-                            if should_protect_numeric_mozc_top(alternatives[w2], alternatives[0], reading):
+                            if should_protect_numeric_mozc_top(
+                                alternatives[w2],
+                                alternatives[0],
+                                reading,
+                                preceding_text=prefix2,
+                                following_text=suffix,
+                            ):
                                 continue
-                            if self.katakana_guard and should_block_katakana_demotion(
-                                alternatives[w2], alternatives[0], reading, alternatives
+                            if self.katakana_guard and (
+                                should_block_katakana_demotion(
+                                    alternatives[w2], alternatives[0], reading, alternatives
+                                )
+                                or should_protect_katakana_mozc_top(
+                                    alternatives[w2], alternatives[0], reading
+                                )
                             ):
                                 continue
                             new_wid = str(candidates[w2]["id"])
@@ -912,12 +1018,77 @@ class OnnxDualEncoderIMEReranker(_BaseRanker):
                                     winner_id=new_wid,
                                     confidence=round(min(0.98, 0.65 + m2), 4),
                                 )
+                                if include_gap:
+                                    result["segments"][seg_idx].update(
+                                        candidate_order=[str(candidates[j]["id"]) for j in order2],
+                                        score_gap=max(0, round(m2 * 10_000)),
+                                    )
                                 if seg_pos < len(current_decisions):
                                     current_decisions[seg_pos] = (alternatives[w2], m2)
                                 self._bump_stat("twopass_changed")
                                 promoted = True
                     except Exception:
                         LOG.debug("conditional 2-pass refine skipped", exc_info=True)
+        if job is not None:
+            self._bump_stat("parallel_requests")
+            rows = result["segments"]
+            choice = job.finish(rows)
+            if job.scored:
+                self._bump_stat("parallel_scored")
+            if choice and all(segments[i]["candidates"][choice[i]]["id"] == rows[i]["winner_id"]
+                              for i in protected):
+                for i, candidate_index in enumerate(choice):
+                    row = rows[i]
+                    winner = segments[i]["candidates"][candidate_index]["id"]
+                    if row["winner_id"] == winner:
+                        continue
+                    row.update(winner_id=winner, confidence=0.65)
+                    if "candidate_order" in row:
+                        row["candidate_order"] = [winner] + [c for c in row["candidate_order"] if c != winner]
+                        row["score_gap"] = 0
+                    current_decisions[seg_offsets[i]] = (words[i][candidate_index], 0.0)
+                    promoted |= candidate_index != 0
+                    self._bump_stat("parallel_changed")
+        if (
+            getattr(self, "enable_collocation_bonus", False)
+            and getattr(self, "context_enabled", False)
+            and getattr(self, "context_chars", 0) > 0
+        ):
+            # Use the actual final choice to the left, including dictionary overrides.
+            tail = ""
+            for i, (segment, row, options) in enumerate(zip(segments, result["segments"], words)):
+                if not i or not _adjacent(segments[i - 1], segment):
+                    tail = str(segment.get("preceding_text", ""))[-self.context_chars:]
+                candidates = segment["candidates"]
+                old = next((k for k, c in enumerate(candidates)
+                            if str(c["id"]) == str(row["winner_id"])), None)
+                if old is None:
+                    tail = ""
+                    continue
+                # No inline embeddings means dictionary/history checks were skipped.
+                new = None
+                if (i not in protected and len(options) > 1 and all(options)
+                        and any(math.isfinite(score) for score in semantic_scores[i])):
+                    new = resolve_case_frame(tail, options, candidates, old)
+                    # Literal phrase fallback when CUDA is off or timed out.
+                    if new is None and (job is None or not job.scored):
+                        for word, strength in hints(segment["read"], tail):
+                            if strength >= 9 and word in options:
+                                k = options.index(word)
+                                if k != old and not candidates[k].get("typing_correction"):
+                                    new = k
+                                break
+                if new is not None:
+                    winner = str(candidates[new]["id"])
+                    row.update(winner_id=winner, confidence=0.8)
+                    if "candidate_order" in row:
+                        row["candidate_order"] = [winner] + [c for c in row["candidate_order"] if c != winner]
+                        row["score_gap"] = 0
+                    current_decisions[seg_offsets[i]] = (options[new], 0.0)
+                    promoted |= new != 0
+                    self._bump_stat("case_frame_changed")
+                    old = new
+                tail = (tail + options[old])[-self.context_chars:]
         if use_live_hysteresis:
             self._record_live_hysteresis(comp_before, comp_readings, current_decisions)
         self._bump_stat("multislot_evaluated")
